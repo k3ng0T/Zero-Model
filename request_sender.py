@@ -2,46 +2,50 @@ import sounddevice as sd
 import soundfile as sf
 import os
 from groq import Groq
+from dotenv import load_dotenv
 
-# ВАЖНО: Вставь сюда свой ключ от Groq
-GROQ_API_KEY = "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"
+# Loading info from .env file
+load_dotenv()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-# Инициализируем клиента Groq
+# Initializing Groq 
 client = Groq(api_key=GROQ_API_KEY)
 
 def record_audio(filename="temp_audio.wav", duration=5, fs=16000):
     print(f"Recording ({duration} sec)...")
     
-    # Записываем звук с дефолтного микрофона
+    # Recording mic
     myrecording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype='int16')
-    sd.wait()  # Ждем окончания записи
+    sd.wait()
     
-    # Сохраняем во временный файл
+    # Saving to file
     sf.write(filename, myrecording, fs)
     print("Sending audio to Groq for transcription...")
     return filename
 
 def transcribe_audio(filename):
-    # Открываем сохраненный файл и отправляем в Groq
+    # Reading the audio and sending to Groq
     with open(filename, "rb") as file:
         transcription = client.audio.transcriptions.create(
-            file=(filename, file.read()), # Сам файл
-            model="whisper-large-v3",     # Используем самую умную модель
-            language="ru",                # Указываем основной язык (он все равно поймет инглиш)
-            response_format="text"        # Просим вернуть просто текст
+            file=(filename, file.read()), 
+            model="whisper-large-v3",     
+            language="en",               
+            response_format="text"        
         )
     return transcription
 
-if __name__ == "__main__":
-    # 1. Записываем голос
-    audio_file = record_audio(duration=5) # Можешь поменять время записи
+def get_voice_input():
+    # 1. Recording mic
+    audio_file = record_audio(duration=5) 
     
-    # 2. Распознаем
+    # 2. Transcribing audio 
     text = transcribe_audio(audio_file)
     
-    # 3. Выводим результат
+    # 3. Outputting the result
     print("\nHeard:", text)
     
-    # Удаляем временный файл, чтобы не мусорить
+    # Deleting the temporary audio file
     if os.path.exists(audio_file):
         os.remove(audio_file)
+
+    return text

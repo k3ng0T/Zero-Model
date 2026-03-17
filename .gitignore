@@ -1,0 +1,5 @@
+venv/
+.env
+*.wav
+__pycache__/
+overlay/target/

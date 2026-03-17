@@ -2,19 +2,17 @@ import pvporcupine
 import pyaudio
 import struct
 import os
+from dotenv import load_dotenv
 
-PICOVOICE_KEY = "z+AnWEPC4N+ghac2Xrm0gMgYrRVKyFKRzFg0P5n6DOqS2uOVt6zkVA=="
+load_dotenv()
+PICOVOICE_KEY = os.getenv("PICOVOICE_API_KEY")
 keyword_path = "Kinny.ppn"
 
-try:
-    porcupine = pvporcupine.create(
-        access_key=PICOVOICE_KEY,
-        keyword_paths=[keyword_path]
-    )
-except Exception as e:
-    print(f"Ошибка Picovoice: {e}")
-    exit()
-
+# Инициализация — выполняется один раз при импорте
+porcupine = pvporcupine.create(
+    access_key=PICOVOICE_KEY,
+    keyword_paths=[keyword_path]
+)
 pa = pyaudio.PyAudio()
 audio_stream = pa.open(
     rate=porcupine.sample_rate,
@@ -24,22 +22,13 @@ audio_stream = pa.open(
     frames_per_buffer=porcupine.frame_length
 )
 
-print("Waiting for 'Okay Kinny'...")
-
-try:
+# For main.py
+def wait_for_keyword():
+    print("Waiting for 'Okay Kinny'...")
     while True:
         pcm = audio_stream.read(porcupine.frame_length, exception_on_overflow=False)
         pcm_unpacked = struct.unpack_from("h" * porcupine.frame_length, pcm)
         keyword_index = porcupine.process(pcm_unpacked)
-
         if keyword_index >= 0:
             print("Heard 'Okay Kinny'!")
-            os.system("python request_sender.py")  # Запускаем другой скрипт для записи и распознавания
-
-
-finally:
-    audio_stream.stop_stream()
-    audio_stream.close()
-    pa.terminate()
-    porcupine.delete()
-    print("Closed")
+            return True 

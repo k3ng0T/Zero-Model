@@ -1,0 +1,9 @@
+pvporcupine
+sounddevice
+soundfile
+pyaudio
+struct
+dotenv
+groq
+json
+os

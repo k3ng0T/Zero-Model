@@ -7,6 +7,60 @@ enum TextChunk {
     Italic(String),
 }
 
+fn parse_text(input: &str) -> Vec<TextChunk> {
+    let mut chunks = Vec::new();
+    let mut remaining = input;
+
+    while !remaining.is_empty() {
+        if let Some(start) = remaining.find("[b]") {
+            let i_start = remaining.find("[i]").unwrap_or(usize::MAX);
+            if start < i_start {
+                if start > 0 {
+                    chunks.push(TextChunk::Normal(remaining[..start].to_string()));
+                }
+                remaining = &remaining[start + 3..];
+                if let Some(end) = remaining.find("[/b]") {
+                    chunks.push(TextChunk::Bold(remaining[..end].to_string()));
+                    remaining = &remaining[end + 4..];
+                } else {
+                    chunks.push(TextChunk::Normal(remaining.to_string()));
+                    break;
+                }
+                continue;
+            }
+        }
+        if let Some(start) = remaining.find("[i]") {
+            if start > 0 {
+                chunks.push(TextChunk::Normal(remaining[..start].to_string()));
+            }
+            remaining = &remaining[start + 3..];
+            if let Some(end) = remaining.find("[/i]") {
+                chunks.push(TextChunk::Italic(remaining[..end].to_string()));
+                remaining = &remaining[end + 4..];
+            } else {
+                chunks.push(TextChunk::Normal(remaining.to_string()));
+                break;
+            }
+        } else if let Some(start) = remaining.find("[b]") {
+            if start > 0 {
+                chunks.push(TextChunk::Normal(remaining[..start].to_string()));
+            }
+            remaining = &remaining[start + 3..];
+            if let Some(end) = remaining.find("[/b]") {
+                chunks.push(TextChunk::Bold(remaining[..end].to_string()));
+                remaining = &remaining[end + 4..];
+            } else {
+                chunks.push(TextChunk::Normal(remaining.to_string()));
+                break;
+            }
+        } else {
+            chunks.push(TextChunk::Normal(remaining.to_string()));
+            break;
+        }
+    }
+    chunks
+}
+
 struct JarvisOverlay {
     messages: Vec<String>,
     displayed: Vec<String>,
@@ -17,24 +71,52 @@ struct JarvisOverlay {
 
 impl JarvisOverlay {
     fn new() -> Self {
+        let args: Vec<String> = std::env::args().collect();
+        let initial_message = if args.len() > 1 {
+            args[1].clone()
+        } else {
+            String::from("Kinny is ready...")
+        };
         Self {
-            messages: vec![String::from("lorem ipsum dolor sit amet, consectetur adipiscing elit. sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.")],
+            messages: vec![initial_message],
             displayed: vec![String::new()],
             char_index: 0,
             last_char_time: Instant::now(),
             last_message_time: None,
         }
     }
+
     fn setup_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
+    
         fonts.font_data.insert(
-            "Inter".to_owned(),
+            "JetBrains-Regular".to_owned(),
             egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Regular.ttf")).into(),
         );
+        fonts.font_data.insert(
+            "JetBrains-Bold".to_owned(),
+            egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Bold.ttf")).into(),
+        );
+        fonts.font_data.insert(
+            "JetBrains-Italic".to_owned(),
+            egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Italic.ttf")).into(),
+        );
+
         fonts.families
             .get_mut(&egui::FontFamily::Proportional)
             .unwrap()
-            .insert(0, "Inter".to_owned());
+            .insert(0, "JetBrains-Regular".to_owned());
+
+        fonts.families
+            .entry(egui::FontFamily::Name("Bold".into()))
+            .or_default()
+            .push("JetBrains-Bold".to_owned());
+
+        fonts.families
+            .entry(egui::FontFamily::Name("Italic".into()))
+            .or_default()
+            .push("JetBrains-Italic".to_owned());
+
         ctx.set_fonts(fonts);
     }
 }
@@ -46,7 +128,7 @@ impl eframe::App for JarvisOverlay {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.char_index < self.messages[0].len() {
-            if self.last_char_time.elapsed() > Duration::from_millis(30) {
+            if self.last_char_time.elapsed() > Duration::from_millis(15) {
                 self.char_index += 1;
                 self.displayed[0] = self.messages[0][..self.char_index].to_string();
                 self.last_char_time = Instant::now();
@@ -55,7 +137,7 @@ impl eframe::App for JarvisOverlay {
         }
 
         if let Some(t) = self.last_message_time {
-            if t.elapsed() > Duration::from_secs(5) {
+            if t.elapsed() > Duration::from_secs(3) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
@@ -82,16 +164,33 @@ impl eframe::App for JarvisOverlay {
                         .strong()
                 );
                 ui.separator();
-                ui.label(
-                egui::RichText::new(&self.displayed[0])
-                    .color(egui::Color32::BLACK)
-                    .size(14.0)
-                );
-});
+                ui.horizontal_wrapped(|ui| {
+                    let chunks = parse_text(&self.displayed[0]);
+                    for chunk in chunks {
+                        match chunk {
+                            TextChunk::Normal(t) => {
+                                ui.label(egui::RichText::new(t).color(egui::Color32::BLACK).size(14.0));
+                            }
+                            TextChunk::Bold(t) => {
+                                ui.label(egui::RichText::new(t)
+                                    .color(egui::Color32::BLACK)
+                                    .size(14.0)
+                                    .family(egui::FontFamily::Name("Bold".into())));
+                            }
+                            TextChunk::Italic(t) => {
+                                ui.label(egui::RichText::new(t)
+                                    .color(egui::Color32::BLACK)
+                                    .size(14.0)
+                                    .family(egui::FontFamily::Name("Italic".into())));
+                            }
+                        }
+                    }
+                });
+            });
 
         ctx.request_repaint_after(Duration::from_millis(30));
     }
-}  // ← закрываем impl eframe::App
+}
 
 fn main() {
     let options = eframe::NativeOptions {

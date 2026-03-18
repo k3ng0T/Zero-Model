@@ -3,3 +3,4 @@ venv/
 *.wav
 __pycache__/
 overlay/target/
+ideas.txt

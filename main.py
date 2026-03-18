@@ -2,6 +2,27 @@ from llm import ask_llm
 from tool import open_website, set_volume, open_app
 from waiting_word import wait_for_keyword
 from request_sender import get_voice_input
+import socket
+import subprocess
+import time
+import re
+
+
+def clean_for_overlay(text):
+    # убираем emotion теги
+    text = re.sub(r'\[emotion:[^\]]+\]', '', text)
+    return text.strip()
+
+
+def send_to_overlay(text):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.connect(("127.0.0.1", 9999))
+        s.sendall(text.encode("utf-8"))
+        s.close()
+    except:
+        pass
+    subprocess.Popen(["overlay/target/release/overlay.exe", text])
 
 
 while True:
@@ -29,5 +50,7 @@ while True:
             result = open_app(tool_args["app_name"])
             print(result)
         print(f"Kinny: {response['comment']}")
+        send_to_overlay(clean_for_overlay(response['content']))
     else:
         print(f"Kinny: {response['content']}")
+        send_to_overlay(clean_for_overlay(response['content']))

@@ -3,6 +3,7 @@ import soundfile as sf
 import os
 from groq import Groq
 from dotenv import load_dotenv
+import time
 
 # Loading info from .env file
 load_dotenv()
@@ -43,6 +44,8 @@ def get_voice_input():
     
     # 3. Outputting the result
     print("\nHeard:", text)
+    
+    time.sleep(5)  # Adding a small delay before deleting the file
     
     # Deleting the temporary audio file
     if os.path.exists(audio_file):

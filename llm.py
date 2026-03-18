@@ -87,14 +87,18 @@ When NOT calling a tool, output ONLY text with emotion tags. Never mix tool call
 chat_history = []
 def ask_llm(user_message):
     chat_history.append({"role": "user", "content": user_message})
-    
-    response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[{"role": "system", "content": SYSTEM_PROMPT}] + chat_history,
-        tools=tools,
-        tool_choice="auto",
-        max_tokens=1024,
-    )
+    try:
+        response = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "system", "content": SYSTEM_PROMPT}] + chat_history,
+            tools=tools,
+            tool_choice="auto",
+            max_tokens=1024,
+        )
+    except Exception as e:
+        print(f"LLM error: {e}")
+        return {"type": "text", "content": "Oops, something went wrong, try again!"}
+
     message = response.choices[0].message
     
     if message.tool_calls:

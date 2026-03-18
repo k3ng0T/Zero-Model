@@ -135,6 +135,9 @@ impl eframe::App for JarvisOverlay {
                 self.last_message_time = Some(Instant::now());
             }
         }
+        if self.char_index >= self.messages[0].len() && self.last_message_time.is_none() {
+            self.last_message_time = Some(Instant::now());
+        }
 
         if let Some(t) = self.last_message_time {
             if t.elapsed() > Duration::from_secs(3) {

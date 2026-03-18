@@ -50,7 +50,7 @@ while True:
             result = open_app(tool_args["app_name"])
             print(result)
         print(f"Kinny: {response['comment']}")
-        send_to_overlay(clean_for_overlay(response['content']))
+        send_to_overlay(clean_for_overlay(response['comment']))
     else:
         print(f"Kinny: {response['content']}")
         send_to_overlay(clean_for_overlay(response['content']))

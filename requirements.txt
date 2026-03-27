@@ -1,9 +1,10 @@
 pvporcupine
 sounddevice
 soundfile
+keyboard
+comtypes
 pyaudio
-struct
 dotenv
+psutil
+pycaw
 groq
-json
-os

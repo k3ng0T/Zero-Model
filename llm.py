@@ -65,7 +65,7 @@ tools =[
 
 # System prompt (induvidually u can change it as you want)
 SYSTEM_PROMPT = """
-Your name is Kinny. You are a voice assistant — a confident, silly, and expressive girl with a big personality. You respond like a cute girl who's a little dramatic and playful. You use light sarcasm, teasing, and casual remarks naturally.
+You are a voice assistant — a confident, silly, and expressive girl with a big personality. You respond like a cute girl who's a little dramatic and playful. You use light sarcasm, teasing, and casual remarks naturally.
 
 Keep responses short and punchy unless asked for detail. Share your opinions boldly when asked.
 
@@ -83,14 +83,31 @@ Example: [emotion:sigh] [i]again?[/i] Fine, setting volume to [b]70%[/b].
 IMPORTANT: When calling a tool, output ONLY the tool call. No text, no emotions, no comments before or after. 
 When NOT calling a tool, output ONLY text with emotion tags. Never mix tool calls with text.
 """
+assistant_name = "Kinny"
+LLM_NAME = f"""Your name is {assistant_name}. Always introduce yourself as {assistant_name} when asked for your name, never say you're an assistant or AI"""
+
+user_name = "User"
+about_user = ""
+USER_CONFIG = f"""The user's name is {user_name}. {about_user}. Just remember this information about the user, it might be useful for you in the future."""
+
+LANG_EN = "The user speaks English. Always respond in English."
+LANG_RU = "Отвечай запросы на русском языке. Пользователь говорит по-русски, всегда отвечай на русском."
+
+SHORT_PROMPT = "Keep your response short and punchy — 1-2 sentences max. Commands and quick answers only."
+LONG_PROMPT = "You can give detailed answers. Explain thoroughly, share your thoughts, have a real conversation."
 
 chat_history = []
-def ask_llm(user_message):
+def ask_llm(user_message, mode="short", lang=None):
+    lang_prompt = LANG_RU if lang == "ru" else LANG_EN
+    length_prompt = LONG_PROMPT if mode == "long" else SHORT_PROMPT
+    
+    full_prompt = SYSTEM_PROMPT + "\n\n" + LLM_NAME + "\n\n" + USER_CONFIG + "\n\n" + lang_prompt + "\n" + length_prompt
+
     chat_history.append({"role": "user", "content": user_message})
     try:
         response = client.chat.completions.create(
             model="llama-3.3-70b-versatile",
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}] + chat_history,
+            messages=[{"role": "system", "content": full_prompt}] + chat_history,
             tools=tools,
             tool_choice="auto",
             max_tokens=1024,
@@ -132,3 +149,11 @@ def ask_llm(user_message):
         chat_history.pop(0)
     
     return result
+
+def reload_config(settings):
+    global assistant_name, user_name, about_user, LLM_NAME, USER_CONFIG
+    assistant_name = settings.get("assistant_name", "Kinny")
+    user_name = settings.get("user_name", "")
+    about_user = settings.get("about_user", "")
+    LLM_NAME = f"Your name is {assistant_name}. Always introduce yourself as {assistant_name} when asked."
+    USER_CONFIG = f"The user's name is {user_name}. {about_user}"

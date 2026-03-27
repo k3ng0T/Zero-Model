@@ -65,6 +65,7 @@ struct JarvisOverlay {
     messages: Vec<String>,
     displayed: Vec<String>,
     char_index: usize,
+    total_chars: usize,
     last_char_time: Instant,
     last_message_time: Option<Instant>,
 }
@@ -77,10 +78,12 @@ impl JarvisOverlay {
         } else {
             String::from("Kinny is ready...")
         };
+        let total_chars = initial_message.chars().count();
         Self {
             messages: vec![initial_message],
             displayed: vec![String::new()],
             char_index: 0,
+            total_chars,
             last_char_time: Instant::now(),
             last_message_time: None,
         }
@@ -88,7 +91,7 @@ impl JarvisOverlay {
 
     fn setup_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
-    
+
         fonts.font_data.insert(
             "JetBrains-Regular".to_owned(),
             egui::FontData::from_static(include_bytes!("../assets/JetBrainsMono-Regular.ttf")).into(),
@@ -127,15 +130,18 @@ impl eframe::App for JarvisOverlay {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.char_index < self.messages[0].len() {
+        if self.char_index < self.total_chars {
             if self.last_char_time.elapsed() > Duration::from_millis(15) {
                 self.char_index += 1;
-                self.displayed[0] = self.messages[0][..self.char_index].to_string();
+                self.displayed[0] = self.messages[0]
+                    .chars()
+                    .take(self.char_index)
+                    .collect::<String>();
                 self.last_char_time = Instant::now();
                 self.last_message_time = Some(Instant::now());
             }
         }
-        if self.char_index >= self.messages[0].len() && self.last_message_time.is_none() {
+        if self.char_index >= self.total_chars && self.last_message_time.is_none() {
             self.last_message_time = Some(Instant::now());
         }
 

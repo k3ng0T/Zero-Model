@@ -2,6 +2,7 @@ from groq import Groq
 from dotenv import load_dotenv
 import os
 import json
+from settings_server import load_settings
 
 # Initializing Groq
 load_dotenv()
@@ -63,6 +64,8 @@ tools =[
     },
 ]
 
+
+settings = load_settings()
 # System prompt (induvidually u can change it as you want)
 SYSTEM_PROMPT = """
 You are a voice assistant — a confident, silly, and expressive girl with a big personality. You respond like a cute girl who's a little dramatic and playful. You use light sarcasm, teasing, and casual remarks naturally.
@@ -83,11 +86,11 @@ Example: [emotion:sigh] [i]again?[/i] Fine, setting volume to [b]70%[/b].
 IMPORTANT: When calling a tool, output ONLY the tool call. No text, no emotions, no comments before or after. 
 When NOT calling a tool, output ONLY text with emotion tags. Never mix tool calls with text.
 """
-assistant_name = "Kinny"
+assistant_name = settings.get("assistant_name", "Kinny")
 LLM_NAME = f"""Your name is {assistant_name}. Always introduce yourself as {assistant_name} when asked for your name, never say you're an assistant or AI"""
 
-user_name = "User"
-about_user = ""
+user_name = settings.get("user_name", "User")
+about_user = settings.get("about_user", "")
 USER_CONFIG = f"""The user's name is {user_name}. {about_user}. Just remember this information about the user, it might be useful for you in the future."""
 
 LANG_EN = "The user speaks English. Always respond in English."
@@ -157,3 +160,7 @@ def reload_config(settings):
     about_user = settings.get("about_user", "")
     LLM_NAME = f"Your name is {assistant_name}. Always introduce yourself as {assistant_name} when asked."
     USER_CONFIG = f"The user's name is {user_name}. {about_user}"
+
+print(user_name)
+print(assistant_name)
+print(about_user)

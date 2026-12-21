@@ -1,0 +1,706 @@
+use crate::{
+    api::Api,
+    audio, capture,
+    config::{Chat, Settings},
+    desktop, intent, vision, voice, Bus, Event, Hotkeys, Mode,
+};
+use eframe::egui;
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::{runtime::Handle, task::JoinHandle};
+
+#[derive(Default)]
+enum OperationTime {
+    #[default]
+    Idle,
+    Running(Instant),
+    Finished(Duration),
+}
+
+pub struct App {
+    pub voice: voice::Voice,
+    pub screen: vision::Screen,
+    pub cfg: Settings,
+    pub draft: Settings,
+    pub config_open: bool,
+    pub services: [String; 2],
+    pub devices: Vec<String>,
+    pub models: Vec<String>,
+    pub listing_vision: bool,
+    pub filter: String,
+    pub status: String,
+    pub input: String,
+    pub transcript: String,
+    pub output: String,
+    pub history: Vec<(String, String)>,
+    pub mode: Option<Mode>,
+    pub recording: bool,
+    pub busy: bool,
+    pub level: f32,
+    pub allow: bool,
+    pub headphones: bool,
+    pub tray: bool,
+    pub overlay: bool,
+    pub hide_at: Option<Instant>,
+    pub commands: bool,
+    pub warning: String,
+    pub message: String,
+    bus: Bus,
+    rx: Receiver<Event>,
+    api: Api,
+    runtime: Handle,
+    handle: Option<JoinHandle<()>>,
+    hotkeys: Option<Hotkeys>,
+    gen: Arc<AtomicU64>,
+    capture_id: u64,
+    stop: Arc<AtomicBool>,
+    target: Option<Sender<String>>,
+    window: isize,
+    timer: OperationTime,
+    watching: bool,
+}
+impl App {
+    pub fn new(ctx: egui::Context, api: Api, runtime: Handle) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let bus = Bus {
+            tx,
+            ctx: ctx.clone(),
+        };
+        let (cfg, warning) = match Settings::load() {
+            Ok(s) => (s, String::new()),
+            Err(err) => (
+                Settings::default(),
+                format!("Не удалось прочитать настройки. {err}"),
+            ),
+        };
+        #[cfg(not(test))]
+        let notify = bus.clone();
+        #[cfg(not(test))]
+        thread::spawn(move || {
+            if let Err(e) = crate::hotkeys::run(notify.clone()) {
+                notify.send(Event::Warning(e.to_string()))
+            }
+        });
+        crate::ui::style(&ctx);
+        Self {
+            voice: Default::default(),
+            screen: Default::default(),
+            draft: cfg.clone(),
+            cfg,
+            config_open: false,
+            services: Default::default(),
+            devices: vec![],
+            models: vec![],
+            listing_vision: false,
+            filter: String::new(),
+            status: "Готово".into(),
+            input: String::new(),
+            transcript: String::new(),
+            output: String::new(),
+            history: vec![],
+            mode: None,
+            recording: false,
+            busy: false,
+            level: 0.,
+            allow: false,
+            headphones: false,
+            tray: false,
+            overlay: false,
+            hide_at: None,
+            commands: false,
+            warning,
+            message: String::new(),
+            bus,
+            rx,
+            api,
+            runtime,
+            handle: None,
+            hotkeys: None,
+            gen: Arc::new(AtomicU64::new(0)),
+            capture_id: 0,
+            stop: Default::default(),
+            target: None,
+            window: 0,
+            timer: OperationTime::Idle,
+            watching: false,
+        }
+    }
+    fn id(&self) -> u64 {
+        self.gen.load(Ordering::Acquire)
+    }
+    fn invalidate(&mut self) {
+        self.voice.stop_partial();
+        self.timer = OperationTime::Idle;
+        self.screen.reset_turn();
+        self.gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+        self.busy = false;
+        self.hide_at = None;
+    }
+    pub fn cancel(&mut self) {
+        self.screen.disconnect();
+        self.reset_input();
+    }
+    fn reset_input(&mut self) {
+        self.invalidate();
+        self.voice = Default::default();
+        self.capture_id += 1;
+        self.stop.store(true, Ordering::Release);
+        self.target = None;
+        self.recording = false;
+        self.mode = None;
+        self.overlay = false;
+        self.level = 0.;
+        self.status = "Остановлено".into();
+    }
+    fn begin_timing(&mut self) {
+        self.timer = OperationTime::Running(Instant::now());
+    }
+    pub fn elapsed(&self) -> Option<Duration> {
+        match self.timer {
+            OperationTime::Finished(elapsed) => Some(elapsed),
+            _ => None,
+        }
+    }
+    fn finish(&mut self, status: &str) {
+        self.busy = false;
+        self.target = None;
+        self.status = status.into();
+        // A later TTS completion must not change the time to the answer.
+        if let OperationTime::Running(started) = self.timer {
+            self.timer = OperationTime::Finished(started.elapsed());
+        }
+        if self.overlay && !self.recording {
+            self.hide_at = Some(Instant::now() + Duration::from_secs(6))
+        }
+    }
+    pub fn refresh_devices(&self) {
+        let bus = self.bus.clone();
+        thread::spawn(move || {
+            bus.send(Event::Devices(audio::devices().map_err(|e| e.to_string())))
+        });
+    }
+    pub fn save(&mut self) {
+        if let Err(e) = self.draft.save() {
+            self.message = e.to_string();
+            return;
+        }
+        self.cancel();
+        self.history.clear();
+        if self.draft.speech != crate::config::Speech::Whisper
+            || !self.draft.whisper_managed
+            || self.draft.whisper_cpu != self.cfg.whisper_cpu
+        {
+            self.api.reset_whisper();
+        }
+        self.cfg = self.draft.clone();
+        if let Some(h) = &self.hotkeys {
+            h.update(self.cfg.dictate_key, self.cfg.assistant_key);
+        }
+        self.config_open = false;
+        self.services = Default::default();
+        self.status = "Настройки сохранены".into();
+    }
+    pub fn fetch_models(&mut self, vision: bool) {
+        self.cancel();
+        self.begin_timing();
+        self.listing_vision = vision;
+        self.filter.clear();
+        self.message = "Загружаю модели…".into();
+        self.models.clear();
+        let api = self.api.clone();
+        let s = if vision {
+            self.draft.for_screen()
+        } else {
+            self.draft.clone()
+        };
+        let bus = self.bus.clone();
+        let id = self.id();
+        self.busy = true;
+        self.handle = Some(self.runtime.spawn(async move {
+            bus.send(match api.models(&s).await {
+                Ok(models) => Event::Models(id, models),
+                Err(e) => Event::Error(id, e.to_string()),
+            });
+        }));
+    }
+    pub fn start(&mut self, mode: Mode, window: isize) {
+        if mode == Mode::Dictate {
+            self.cancel();
+        } else {
+            self.reset_input();
+        }
+        self.transcript.clear();
+        self.output.clear();
+        self.warning.clear();
+        self.overlay = window != 0;
+        self.mode = Some(mode);
+        self.window = window;
+        if let Err(e) = self.cfg.check_speech() {
+            self.finish(&e.to_string());
+            return;
+        }
+        self.status = if mode == Mode::Live && self.cfg.wake {
+            "Жду «Окей, Кинни»"
+        } else if mode == Mode::Live {
+            "Слушаю до паузы"
+        } else {
+            "Идёт запись"
+        }
+        .into();
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.recording = true;
+        let stop = self.stop.clone();
+        let bus = self.bus.clone();
+        let name = self.cfg.microphone.clone();
+        let speech = self.cfg.speech;
+        let cid = self.capture_id;
+        let live = mode == Mode::Live;
+        let opts = audio::Recording {
+            diagnostic: false,
+            live,
+            dictate: mode == Mode::Dictate,
+            noisy: self.cfg.noisy_room,
+            partials: self.cfg.speech.local() && self.cfg.partials && !(live && self.cfg.wake),
+            mute_input: self.voice.mute_input.clone(),
+        };
+        thread::spawn(move || {
+            if let Err(e) = speech.check_key() {
+                bus.send(Event::AudioError(cid, e.to_string()));
+                return;
+            }
+            let result = audio::record(
+                &name,
+                opts,
+                stop,
+                || bus.send(Event::SpeechStarted(cid)),
+                |pcm| bus.send(Event::Audio(cid, pcm)),
+                |level| bus.send(Event::Meter(cid, level)),
+                |pcm| bus.send(Event::PartialAudio(cid, pcm)),
+            );
+            if let Err(e) = result {
+                bus.send(Event::AudioError(cid, e.to_string()));
+            }
+        });
+        if mode == Mode::Dictate && !self.cfg.preview && window != 0 {
+            // COM elements stay in their apartment. Dropping the sender cancels a pending insert.
+            let (tx, rx) = mpsc::channel::<String>();
+            self.target = Some(tx);
+            let bus = self.bus.clone();
+            let gen = self.gen.clone();
+            let id = self.id();
+            thread::spawn(move || {
+                let com = desktop::Com::init();
+                let target = com
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))
+                    .and_then(|_| desktop::Target::snapshot(window));
+                if let Ok(text) = rx.recv() {
+                    let r =
+                        target.and_then(|t| t.insert(&text, || gen.load(Ordering::Acquire) != id));
+                    bus.send(match r {
+                        Ok(()) => Event::Result(id, "Ввод передан Windows".into()),
+                        Err(e) => Event::Error(id, format!("Проверьте поле. {e}")),
+                    });
+                }
+            });
+        }
+    }
+    pub fn release(&mut self) {
+        if self.recording && self.mode != Some(Mode::Live) {
+            self.voice.stop_partial();
+            self.begin_timing();
+            self.recording = false;
+            self.busy = true;
+            self.level = 0.;
+            self.stop.store(true, Ordering::Release);
+            self.status = "Завершаю запись".into();
+        }
+    }
+    fn audio(&mut self, samples: Vec<i16>) {
+        if self.mode == Some(Mode::Dictate) && samples.len() == audio::DICTATION_LIMIT {
+            self.voice.stop_partial();
+            self.target = None;
+            self.recording = false;
+            self.level = 0.;
+            self.voice.imported = Some(Arc::new(samples));
+            self.finish("Диктовка достигла 10 минут. Запись в памяти, подтвердите распознавание в черновик.");
+            return;
+        }
+        self.recognize(Arc::new(samples));
+    }
+    fn recognize(&mut self, samples: Arc<Vec<i16>>) {
+        self.voice.stop_partial();
+        self.voice.recognition_started = Some(Instant::now());
+        self.voice.metrics = None;
+        self.voice.duration = Duration::from_secs_f64(samples.len() as f64 / audio::RATE as f64);
+        if self.mode == Some(Mode::Live) {
+            self.invalidate();
+            self.begin_timing();
+            self.window = desktop::foreground();
+        }
+        self.busy = true;
+        self.output.clear();
+        self.transcript.clear();
+        self.status =
+            if self.cfg.speech == crate::config::Speech::Whisper && self.cfg.whisper_managed {
+                "Распознаю в Whisper · Esc для отмены"
+            } else if self.cfg.speech == crate::config::Speech::Ollama {
+                "Распознаю в Ollama · первый запуск может занять несколько минут · Esc для отмены"
+            } else {
+                "Распознаю речь"
+            }
+            .into();
+        let dictate = self.mode == Some(Mode::Dictate);
+        if dictate {
+            self.voice.retry = Some(samples.clone());
+        }
+        let live = self.mode == Some(Mode::Live);
+        let api = self.api.clone();
+        let s = self.cfg.clone();
+        let bus = self.bus.clone();
+        let id = self.id();
+        self.handle = Some(self.runtime.spawn(async move {
+            let result = if dictate {
+                voice::dictate(&api, &s, &samples, |t| {
+                    bus.send(Event::DictationProgress(id, t))
+                })
+                .await
+            } else {
+                api.transcribe(&s, &samples).await
+            };
+            bus.send(match result {
+                Ok(t) => Event::Transcript(id, t),
+                Err(e) if live && e.is::<crate::api::NoSpeech>() => Event::Quiet(id),
+                Err(e) => Event::Error(id, e.to_string()),
+            });
+        }));
+    }
+    pub fn submit(&mut self) {
+        if self.input.trim().is_empty() {
+            return;
+        }
+        self.reset_input();
+        self.window = 0;
+        self.begin_timing();
+        self.mode = Some(Mode::Assistant);
+        let q = std::mem::take(&mut self.input);
+        self.output.clear();
+        self.transcript = q.trim().to_string();
+        self.process()
+    }
+    fn process(&mut self) {
+        let id = self.id();
+        let bus = self.bus.clone();
+        if self.mode == Some(Mode::Dictate) {
+            if self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.send(self.transcript.clone()).is_ok())
+            {
+                self.status = "Ввожу текст".into();
+                return;
+            }
+            self.finish("Текст готов · черновик");
+            return;
+        }
+        if self.mode == Some(Mode::Live)
+            && matches!(
+                self.transcript
+                    .trim()
+                    .trim_end_matches(['.', '!'])
+                    .to_lowercase()
+                    .as_str(),
+                "стоп" | "stop" | "отмена"
+            )
+        {
+            self.cancel();
+            return;
+        }
+        if self.screen.connected {
+            self.see();
+            return;
+        }
+        if let Some(actions) = intent::plan(&self.transcript) {
+            if !self.allow
+                || self.mode == Some(Mode::Live)
+                || (actions.iter().any(intent::Action::needs_window) && self.window == 0)
+            {
+                bus.send(Event::Preview(id, actions));
+                return;
+            }
+            self.status = "Выполняю команду".into();
+            self.busy = true;
+            let window = self.window;
+            let gen = self.gen.clone();
+            thread::spawn(move || {
+                let result = desktop::Com::init().and_then(|_com| {
+                    let mut reports = vec![];
+                    for action in actions {
+                        anyhow::ensure!(gen.load(Ordering::Acquire) == id, "Отменено");
+                        match desktop::execute(&action, window) {
+                            Ok(result) => reports.push(result),
+                            Err(error) => {
+                                reports.push(format!(
+                                    "Шаг «{}» остановлен. {error}",
+                                    action.describe()
+                                ));
+                                anyhow::bail!("{}", reports.join(" · "));
+                            }
+                        }
+                    }
+                    Ok(reports.join(" · "))
+                });
+                bus.send(match result {
+                    Ok(msg) => Event::Result(id, msg),
+                    Err(e) => Event::Error(id, e.to_string()),
+                })
+            });
+            return;
+        }
+        if self.cfg.chat == Chat::Off {
+            self.finish(
+                "Команда не найдена. Для вопросов выберите модель в «Настройки → Ассистент».",
+            );
+            return;
+        }
+        let history = self.history.clone();
+        let text = self.transcript.clone();
+        let api = self.api.clone();
+        let cfg = self.cfg.clone();
+        self.status = "Получаю ответ".into();
+        self.busy = true;
+        self.handle = Some(self.runtime.spawn(async move {
+            let r = api
+                .reply(&cfg, &text, &history, |part| {
+                    bus.send(Event::Delta(id, part))
+                })
+                .await;
+            bus.send(match r {
+                Ok(text) => Event::Answer(id, text),
+                Err(e) => Event::Error(id, e.to_string()),
+            })
+        }));
+    }
+    fn answer(&mut self, text: String) {
+        self.output = text.clone();
+        if self.screen.connected {
+            self.screen.previous = Some((self.transcript.clone(), text.clone()));
+        } else {
+            self.history.push((self.transcript.clone(), text.clone()));
+            while self.history.len() > 8
+                || self
+                    .history
+                    .iter()
+                    .map(|(q, a)| q.len() + a.len())
+                    .sum::<usize>()
+                    > 24000
+            {
+                self.history.remove(0);
+            }
+        }
+        self.finish("Ответ готов");
+        if self.cfg.tts
+            && (self.mode != Some(Mode::Live) || self.headphones || self.cfg.speaker_mode)
+        {
+            let mute = self.voice.mute_input.clone();
+            if self.mode == Some(Mode::Live) && !self.headphones {
+                mute.store(true, Ordering::Release);
+                self.level = 0.;
+            }
+            let id = self.id();
+            let gen = self.gen.clone();
+            let bus = self.bus.clone();
+            self.busy = true;
+            self.status = "Озвучиваю ответ".into();
+            let (language, rate, volume) = (
+                self.cfg.tts_language.clone(),
+                self.cfg.tts_rate,
+                self.cfg.tts_volume,
+            );
+            thread::spawn(move || {
+                let r = desktop::speak(&text, &language, rate, volume, || {
+                    gen.load(Ordering::Acquire) != id
+                });
+                mute.store(false, Ordering::Release);
+                bus.send(match r {
+                    Ok(()) => Event::Result(id, "Ответ готов".into()),
+                    Err(e) => Event::Result(id, format!("Не удалось озвучить ответ. {e}")),
+                });
+            });
+        }
+    }
+    pub fn events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Ready(h, tray) => {
+                    h.update(self.cfg.dictate_key, self.cfg.assistant_key);
+                    self.tray = tray;
+                    self.hotkeys = Some(h);
+                }
+                Event::Warning(s) => self.warning = s,
+                Event::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Event::Press(mode, w) if !self.config_open => self.start(mode, w),
+                Event::Cancel => {
+                    if self.config_open && self.busy {
+                        self.message = "Проверка подключения отменена".into();
+                    }
+                    self.cancel();
+                }
+                Event::Release if self.overlay => self.release(),
+                Event::Meter(id, v) if self.capture_id == id => self.level = v,
+                Event::Audio(id, pcm) if self.capture_id == id => self.audio(pcm),
+                Event::MicSample(id, pcm) if self.id() == id => {
+                    self.message = if audio::voiced(&pcm) {
+                        "Проба готова · можно прослушать на этом ПК"
+                    } else {
+                        "Тихий сигнал. Проверьте устройство или уровень."
+                    }
+                    .into();
+                    self.voice.sample = Some(Arc::new(pcm));
+                    self.level = 0.;
+                    self.recording = false;
+                    self.finish("Проба готова");
+                }
+                Event::Imported(id, pcm) if self.id() == id => {
+                    self.voice.imported = Some(Arc::new(pcm));
+                    self.finish("WAV загружен на этом ПК. Подтвердите распознавание.");
+                }
+                Event::PartialAudio(cid, pcm) if self.capture_id == cid && self.recording => {
+                    self.preview_audio(pcm)
+                }
+                Event::PartialText(id, t) if self.id() == id && self.recording && !self.busy => {
+                    self.voice.partial = t
+                }
+                Event::DictationProgress(id, t) if self.id() == id => self.transcript = t,
+                Event::Edited(id, t) if self.id() == id => {
+                    self.voice
+                        .original
+                        .get_or_insert_with(|| self.transcript.clone());
+                    self.transcript = t;
+                    self.finish("Черновик обновлён · проверьте текст");
+                }
+                Event::SpeechStarted(id)
+                    if self.capture_id == id && self.mode == Some(Mode::Live) =>
+                {
+                    self.invalidate();
+                    self.voice.armed_phrase = self
+                        .voice
+                        .armed_until
+                        .take()
+                        .is_some_and(|until| Instant::now() < until);
+                    self.status = "Слушаю новую фразу".into();
+                }
+                Event::AudioError(id, s) if self.capture_id == id => {
+                    self.capture_id += 1;
+                    self.voice.armed_until = None;
+                    self.voice.armed_phrase = false;
+                    self.recording = false;
+                    self.level = 0.;
+                    self.invalidate();
+                    self.finish(&s);
+                }
+                Event::Transcript(id, t) if self.id() == id => {
+                    if let Some(started) = self.voice.recognition_started.take() {
+                        self.voice.metrics = Some(started.elapsed());
+                    }
+                    self.accept_transcript(t);
+                }
+                Event::Quiet(id) if self.id() == id => {
+                    self.voice.armed_phrase = false;
+                    self.finish("Речь не распознана · продолжаю слушать");
+                }
+                Event::Delta(id, t) if self.id() == id => self.output.push_str(&t),
+                Event::Answer(id, t) if self.id() == id => self.answer(t),
+                Event::Preview(id, a) if self.id() == id => {
+                    self.output = a
+                        .iter()
+                        .map(intent::Action::describe)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.finish("Предпросмотр · действие не выполнялось");
+                }
+                Event::Result(id, t) if self.id() == id => {
+                    if self.config_open {
+                        self.message = t.clone();
+                    }
+                    self.finish(&t)
+                }
+                Event::Error(id, e) if self.id() == id => {
+                    self.screen.pending = None;
+                    self.screen.connected = false;
+                    self.screen.previous = None;
+                    if self.config_open {
+                        self.message = e.clone();
+                        self.recording = false;
+                        self.level = 0.;
+                    }
+                    if self.mode == Some(Mode::Live) {
+                        self.voice.armed_until = None;
+                        self.voice.armed_phrase = false;
+                        self.stop.store(true, Ordering::Release);
+                        self.capture_id += 1;
+                        self.recording = false;
+                    }
+                    self.finish(&e);
+                }
+                Event::Models(id, models) if self.id() == id => {
+                    self.finish("Список моделей загружен");
+                    self.message = format!("Доступно моделей: {}", models.len());
+                    self.models = models;
+                }
+                Event::Devices(Ok(d)) => self.devices = d,
+                Event::Devices(Err(e)) => self.message = e,
+                Event::Screen(id, update) if self.id() == id => self.screen_update(ctx, update),
+                _ => {}
+            }
+        }
+        if let Some(deadline) = self.voice.armed_until {
+            if Instant::now() >= deadline {
+                self.voice.armed_until = None;
+                self.status = "Жду «Окей, Кинни»".into();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        let watch = self.recording || self.busy || self.overlay || self.screen.connected;
+        if watch != self.watching {
+            if let Some(h) = &self.hotkeys {
+                h.watch(watch);
+                self.watching = watch;
+            }
+        }
+        if let Some(at) = self.hide_at {
+            if Instant::now() >= at {
+                self.overlay = false;
+                self.hide_at = None
+            } else {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            }
+        }
+    }
+}
+mod screen;
+mod speech;
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+#[path = "flow_tests.rs"]
+mod flow_tests;

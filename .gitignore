@@ -1,7 +1,10 @@
-venv/
 .env
+.env.*
+!.env.example
 *.wav
-__pycache__/
-overlay/target/
-ideas.txt
+/target/
 settings.json
+settings.json.*.bak
+*.lnk
+*.gguf
+ggml-*.bin

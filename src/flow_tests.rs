@@ -1,0 +1,819 @@
+use super::*;
+use crate::config::Speech;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+};
+
+fn app() -> App {
+    let mut app = App::new(
+        egui::Context::default(),
+        Api::new().unwrap(),
+        Handle::current(),
+    );
+    app.cfg = Settings {
+        offline: true,
+        speech: Speech::Whisper,
+        chat: Chat::Ollama,
+        ..Default::default()
+    };
+    app
+}
+
+fn server(status: u16, body: &'static str) -> (u16, thread::JoinHandle<Vec<u8>>) {
+    let (port, requests) = sequence(status, vec![body.to_string()]);
+    (
+        port,
+        thread::spawn(move || requests.join().unwrap().remove(0)),
+    )
+}
+
+fn sequence(status: u16, responses: Vec<String>) -> (u16, thread::JoinHandle<Vec<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for body in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut bytes = vec![];
+            let mut chunk = [0; 4096];
+            loop {
+                let n = socket.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap_or("0")
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            requests.push(bytes);
+        }
+        requests
+    });
+    (port, handle)
+}
+async fn drain(app: &mut App) {
+    let ctx = app.bus.ctx.clone();
+    for _ in 0..300 {
+        app.events(&ctx);
+        if !app.busy {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("workflow did not finish: {}", app.status);
+}
+#[tokio::test]
+async fn timing_is_scoped_to_one_operation() {
+    let mut a = app();
+    let ctx = a.bus.ctx.clone();
+    assert_eq!(a.elapsed(), None);
+    a.finish("Нет запроса");
+    assert_eq!(a.elapsed(), None);
+
+    a.input = "Громкость 50".into();
+    a.submit();
+    assert!(matches!(a.timer, OperationTime::Running(_)));
+    a.events(&ctx);
+    let first = a.elapsed().unwrap();
+    a.bus.send(Event::Result(a.id(), "Ответ готов".into()));
+    a.events(&ctx);
+    assert_eq!(a.elapsed(), Some(first));
+
+    let old_id = a.id();
+    a.cancel();
+    a.bus.send(Event::Error(old_id, "Старая ошибка".into()));
+    a.events(&ctx);
+    assert_eq!(a.elapsed(), None);
+    assert_eq!(a.status, "Остановлено");
+    a.begin_timing();
+    a.screen_update(&ctx, vision::Update::Sources(vec![]));
+    assert!(a.elapsed().is_some());
+    a.begin_timing();
+    assert!(a.elapsed().is_none());
+    a.screen_update(&ctx, vision::Update::Picture(capture::fixture(1)));
+    assert!(a.elapsed().is_some());
+
+    a.mode = Some(Mode::Live);
+    a.bus.send(Event::SpeechStarted(a.capture_id));
+    a.events(&ctx);
+    assert!(a.elapsed().is_none());
+    a.begin_timing();
+    a.screen.connected = true;
+    a.screen_update(&ctx, vision::Update::Picture(capture::fixture(2)));
+    assert!(matches!(a.timer, OperationTime::Running(_)));
+}
+
+#[tokio::test]
+async fn failed_preview_and_probe_never_report_previous_duration() {
+    let mut a = app();
+    let old = Duration::from_secs(300);
+    a.timer = OperationTime::Finished(old);
+    a.screen.selected = Some(vision_request(&a, vision::Mode::Ask).source);
+    a.preview_source();
+    assert_eq!(a.elapsed(), None);
+    drain(&mut a).await;
+    assert!(a.status.contains("Окно закрыто"));
+    assert!(a.elapsed().unwrap() < old);
+
+    a.config_open = true;
+    a.timer = OperationTime::Finished(old);
+    let (port, request) = server(401, "{}");
+    a.cfg.ollama_port = port;
+    a.test_vision(a.cfg.clone());
+    assert_eq!(a.elapsed(), None);
+    drain(&mut a).await;
+    request.join().unwrap();
+    assert!(a.message.contains("ключ"));
+    assert!(a.elapsed().unwrap() < old);
+    a.cancel();
+    assert_eq!(a.elapsed(), None);
+}
+
+#[tokio::test]
+async fn early_release_finishes_without_opening_the_microphone() {
+    let mut a = app();
+    a.mode = Some(Mode::Dictate);
+    a.recording = true;
+    a.release();
+    assert!(a.busy && a.stop.load(Ordering::Acquire));
+    let error = audio::record(
+        "",
+        Default::default(),
+        a.stop.clone(),
+        || panic!(),
+        |_| panic!(),
+        |_| panic!(),
+        |_| panic!(),
+    )
+    .unwrap_err();
+    a.bus
+        .send(Event::AudioError(a.capture_id, error.to_string()));
+    a.events(&a.bus.ctx.clone());
+    assert!(!a.busy && !a.recording);
+    assert!(a.status.contains("до запуска микрофона"));
+    assert!(a.transcript.is_empty());
+    assert!(a.elapsed().is_none());
+}
+
+#[tokio::test]
+async fn wav_dictation_stays_literal() {
+    let mut a = app();
+    let (port, request) = server(200, r#"{"text":"Открой Steam"}"#);
+    a.mode = Some(Mode::Dictate);
+    a.allow = true;
+    a.cfg.whisper_port = port;
+    a.audio(vec![900; audio::RATE]);
+    drain(&mut a).await;
+    assert_eq!(a.transcript, "Открой Steam");
+    assert!(a.output.is_empty());
+    assert!(a.history.is_empty());
+    assert_eq!(a.status, "Текст готов · черновик");
+    let req = request.join().unwrap();
+    assert!(req.starts_with(b"POST /inference "));
+    assert!(req.windows(4).any(|w| w == b"RIFF"));
+    assert!(!String::from_utf8_lossy(&req)
+        .to_lowercase()
+        .contains("authorization:"));
+}
+#[tokio::test]
+async fn chat_stream_and_catalog() {
+    let mut a = app();
+    let (port, request) = server(
+        200,
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\ndata: [DONE]\n\n",
+    );
+    a.cfg.ollama_port = port;
+    a.input = "Как дела?".into();
+    a.submit();
+    drain(&mut a).await;
+    assert_eq!(a.output, "Привет");
+    assert_eq!(a.history.len(), 1);
+    let req = request.join().unwrap();
+    assert!(req.starts_with(b"POST /v1/chat/completions "));
+    assert!(String::from_utf8_lossy(&req).contains("Как дела?"));
+    let (port, request) = server(200, r#"{"data":[{"id":"local-b"},{"id":"local-a"}]}"#);
+    a.draft = a.cfg.clone();
+    a.draft.ollama_port = port;
+    a.fetch_models(false);
+    drain(&mut a).await;
+    assert_eq!(a.models, ["local-a", "local-b"]);
+    assert!(request.join().unwrap().starts_with(b"GET /v1/models "));
+}
+#[tokio::test]
+async fn failed_service_does_not_pollute_chat() {
+    for code in [401, 429, 500] {
+        let mut a = app();
+        let (port, request) = server(code, "{}");
+        a.cfg.ollama_port = port;
+        a.input = "тест".into();
+        a.submit();
+        drain(&mut a).await;
+        assert!(a.history.is_empty() && !a.busy && !a.status.is_empty());
+        request.join().unwrap();
+    }
+}
+#[tokio::test]
+async fn no_stale_events_after_cancel_or_barge_in() {
+    let mut a = app();
+    let id = a.id();
+    let ctx = a.bus.ctx.clone();
+    a.mode = Some(Mode::Live);
+    a.busy = true;
+    a.bus.send(Event::SpeechStarted(a.capture_id));
+    a.bus.send(Event::Answer(id, "old answer".into()));
+    a.events(&ctx);
+    assert!(!a.busy);
+    assert!(a.history.is_empty());
+    let id = a.id();
+    a.cancel();
+    a.bus.send(Event::Transcript(id, "Открой Steam".into()));
+    a.bus.send(Event::Delta(id, "late".into()));
+    a.events(&ctx);
+    assert!(a.output.is_empty() && a.transcript.is_empty());
+}
+#[tokio::test]
+async fn commands_are_previewed_by_default_even_with_chat() {
+    let mut a = app();
+    a.input = "Громкость 50".into();
+    a.submit();
+    drain(&mut a).await;
+    assert_eq!(a.output, "Громкость 50%");
+    assert!(a.history.is_empty());
+}
+
+fn vision_request(a: &App, mode: vision::Mode) -> vision::Request {
+    vision::Request {
+        api: a.api.clone(),
+        settings: a.cfg.for_screen(),
+        mode,
+        source: capture::Source::Window {
+            handle: 0,
+            pid: 0,
+            created: 0,
+            title: "Private window title".into(),
+        },
+        question: "Найди настройки".into(),
+        previous: None,
+        job: vision::Job {
+            id: a.id(),
+            generation: a.gen.clone(),
+            bus: a.bus.clone(),
+        },
+    }
+}
+
+fn reply_sse(text: &str) -> String {
+    let data = serde_json::json!({"choices":[{"delta":{"content":text}}]});
+    format!("data: {data}\n\ndata: [DONE]\n\n")
+}
+
+fn fake_action(
+    _: &capture::Source,
+    step: vision::Step,
+    job: &vision::Job,
+    _: &capture::Frame,
+) -> anyhow::Result<String> {
+    assert!(job.active());
+    Ok(format!("checked {}", step.description()))
+}
+
+#[tokio::test]
+async fn multi_step_vision_uses_fresh_frames_and_separate_profile() {
+    let (port, requests) = sequence(
+        200,
+        [
+            r#"{"action":"press","name":"Настройки"}"#,
+            r#"{"action":"toggle","name":"Звук"}"#,
+            r#"{"action":"done","text":"Звук включён"}"#,
+        ]
+        .map(reply_sse)
+        .to_vec(),
+    );
+    let mut a = app();
+    a.cfg.chat = Chat::Off;
+    a.cfg.vision_provider = Chat::Local;
+    a.cfg.vision_model = "test-vision".into();
+    a.cfg.local_port = port;
+    a.screen.connected = true;
+    let mut frames = 0;
+    vision_request(&a, vision::Mode::Task)
+        .advance(
+            || {
+                frames += 1;
+                std::future::ready(Ok(capture::fixture(frames)))
+            },
+            fake_action,
+        )
+        .await
+        .unwrap();
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(frames, 3);
+    assert_eq!(a.screen.log.len(), 2);
+    assert!(a.screen.timing.as_ref().unwrap().contains("Кадр 3"));
+    assert_eq!(a.output, "Звук включён");
+    assert!(a.history.is_empty());
+    let requests = requests.join().unwrap();
+    let mut images = std::collections::HashSet::new();
+    for (index, req) in requests.iter().enumerate() {
+        let text = std::str::from_utf8(req).unwrap();
+        assert!(!text.contains("Private window title"));
+        assert!(!text.to_lowercase().contains("authorization:"));
+        let body: serde_json::Value =
+            serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "test-vision");
+        let parts = &body["messages"][1]["content"];
+        let user: serde_json::Value =
+            serde_json::from_str(parts[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(user["acknowledged_steps"].as_array().unwrap().len(), index);
+        let url = parts[1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,/9j/"));
+        assert!(images.insert(url.to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn approval_marks_the_target_only_on_the_current_frame() {
+    let mut a = app();
+    a.screen.connected = true;
+    let job = vision_request(&a, vision::Mode::Task).job;
+    let (accept, mut rx) = tokio::sync::oneshot::channel();
+    job.notify(vision::Update::Picture(capture::fixture(1)));
+    job.notify(vision::Update::Point(300, 420));
+    job.notify(vision::Update::Confirm(vision::Approval {
+        description: "test".into(),
+        accept,
+    }));
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(a.screen.point, Some((300, 420)));
+    assert!(a.screen.scroll_to_approval);
+    assert_eq!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    a.screen.pending.take().unwrap().accept.send(()).unwrap();
+    assert_eq!(rx.try_recv(), Ok(()));
+    job.notify(vision::Update::Picture(capture::fixture(2)));
+    a.events(&a.bus.ctx.clone());
+    assert!(a.screen.point.is_none());
+}
+
+#[tokio::test]
+async fn unchanged_window_stops_before_another_upload() {
+    let mut a = app();
+    let (port, requests) = sequence(200, vec![reply_sse(r#"{"action":"press","name":"Next"}"#)]);
+    a.cfg.ollama_port = port;
+    let mut frames = 0;
+    let err = vision_request(&a, vision::Mode::Task)
+        .advance(
+            || {
+                frames += 1;
+                std::future::ready(Ok(capture::fixture(1)))
+            },
+            fake_action,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("не изменилось"));
+    assert_eq!(frames, 3);
+    assert_eq!(requests.join().unwrap().len(), 1);
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(a.screen.log.len(), 1);
+}
+
+#[tokio::test]
+async fn repeat_steps_are_blocked_even_if_label_case_changes() {
+    let mut a = app();
+    let (port, requests) = sequence(
+        200,
+        [
+            r#"{"action":"toggle","name":"Звук"}"#,
+            r#"{"action":"toggle","name":"ЗВУК"}"#,
+        ]
+        .map(reply_sse)
+        .to_vec(),
+    );
+    a.cfg.ollama_port = port;
+    let mut frames = 0;
+    let err = vision_request(&a, vision::Mode::Task)
+        .advance(
+            || {
+                frames += 1;
+                std::future::ready(Ok(capture::fixture(frames)))
+            },
+            fake_action,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("повторила"));
+    assert_eq!(requests.join().unwrap().len(), 2);
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(a.screen.log.len(), 1);
+}
+
+#[tokio::test]
+async fn guide_can_only_point_at_a_frame() {
+    let mut a = app();
+    let (port, requests) = sequence(
+        200,
+        [
+            r#"{"action":"show","x":818,"y":62,"text":"Справа вверху"}"#,
+            r#"{"action":"press","name":"OK"}"#,
+        ]
+        .map(reply_sse)
+        .to_vec(),
+    );
+    a.cfg.ollama_port = port;
+    a.screen.connected = true;
+    let snap = || std::future::ready(Ok(capture::fixture(1)));
+    vision_request(&a, vision::Mode::Guide)
+        .advance(snap, fake_action)
+        .await
+        .unwrap();
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(a.screen.point, Some((818, 62)));
+    assert!(vision_request(&a, vision::Mode::Guide)
+        .advance(snap, fake_action)
+        .await
+        .is_err());
+    assert_eq!(requests.join().unwrap().len(), 2);
+    assert!(a.screen.log.is_empty());
+}
+
+#[tokio::test]
+async fn monitor_is_read_only_and_cancel_invalidates_consent() {
+    let mut a = app();
+    a.screen.connected = true;
+    let mut task = vision_request(&a, vision::Mode::Task);
+    task.source = capture::Source::Monitor {
+        handle: 0,
+        bounds: Default::default(),
+        name: "fixture".into(),
+    };
+    let no_capture = || async { panic!("unexpected screen capture") };
+    assert!(task.advance(no_capture, fake_action).await.is_err());
+    let old = vision_request(&a, vision::Mode::Ask);
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.screen.pending = Some(vision::Approval {
+        description: "test".into(),
+        accept: tx,
+    });
+    a.cancel();
+    assert!(old.advance(no_capture, fake_action).await.is_err());
+    assert!(!a.screen.connected);
+    assert_eq!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+}
+
+#[tokio::test]
+async fn vision_never_uses_cloud_in_local_mode() {
+    let mut a = app();
+    a.cfg.vision_provider = Chat::OpenRouter;
+    a.cfg.vision_model = "cloud".into();
+    let result = vision_request(&a, vision::Mode::Ask)
+        .advance(|| async { panic!("no capture allowed") }, fake_action)
+        .await;
+    assert!(result.unwrap_err().to_string().contains("отключён"));
+}
+
+#[tokio::test]
+async fn ollama_speech_is_local_and_never_executes_dictation() {
+    let mut a = app();
+    let (port, requests) = sequence(
+        200,
+        vec![
+            r#"{"text":"Открой Steam."}"#.into(),
+            r#"{"text":"Новый абзац. Привет!"}"#.into(),
+        ],
+    );
+    a.cfg.speech = Speech::Ollama;
+    a.cfg.ollama_port = port;
+    a.cfg.paragraphs = true;
+    a.mode = Some(Mode::Dictate);
+    a.allow = true;
+    a.audio(vec![1200; audio::RATE * 34]);
+    drain(&mut a).await;
+    assert_eq!(a.transcript, "Открой Steam.\n\nПривет!");
+    assert!(a.output.is_empty() && a.history.is_empty() && a.voice.retry.is_none());
+    let calls = requests.join().unwrap();
+    assert_eq!(calls.len(), 2);
+    for request in calls {
+        let headers = String::from_utf8_lossy(&request[..request.len().min(600)]);
+        assert!(headers.starts_with("POST /v1/audio/transcriptions "));
+        assert!(!headers.to_lowercase().contains("authorization:"));
+        assert!(request.windows(4).any(|p| p == b"RIFF"));
+        assert!(request.windows(10).any(|p| p == b"gemma4:e4b"));
+    }
+    a.cfg.ollama_stt = "remote:cloud".into();
+    assert!(a.cfg.check_speech().is_err());
+}
+
+#[tokio::test]
+async fn partials_and_unaddressed_voice_cannot_dispatch() {
+    let mut a = app();
+    a.cfg.wake = true;
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    a.screen.connected = true;
+    a.accept_transcript("включи музыку".into());
+    assert!(!a.busy && a.transcript.is_empty() && a.screen.previous.is_none());
+    a.screen.connected = false;
+    a.accept_transcript("Окей Кинни".into());
+    assert!(a.voice.armed_until.is_some());
+    a.accept_transcript("Громкость 50".into());
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(a.output, "Громкость 50%");
+    assert!(a.voice.armed_until.is_none());
+    a.cancel();
+    a.mode = Some(Mode::Dictate);
+    a.recording = true;
+    let id = a.id();
+    a.bus.send(Event::PartialText(id, "Открой Steam".into()));
+    a.events(&a.bus.ctx.clone());
+    assert!(a.transcript != "Открой Steam" && a.voice.partial == "Открой Steam");
+    a.release();
+    a.bus.send(Event::PartialText(id, "late".into()));
+    a.events(&a.bus.ctx.clone());
+    assert!(a.voice.partial.is_empty());
+}
+
+#[tokio::test]
+async fn retry_is_draft_only_and_edits_keep_original() {
+    let mut a = app();
+    let (port, first) = server(500, "{}");
+    a.cfg.whisper_port = port;
+    a.mode = Some(Mode::Dictate);
+    a.audio(vec![900; audio::RATE]);
+    drain(&mut a).await;
+    first.join().unwrap();
+    assert!(a.voice.retry.is_some());
+    let (port, second) = server(200, r#"{"text":"Привет"}"#);
+    a.cfg.whisper_port = port;
+    let (tx, rx) = mpsc::channel();
+    a.target = Some(tx);
+    a.retry_dictation();
+    drain(&mut a).await;
+    second.join().unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(a.transcript, "Привет");
+    let (port, third) = sequence(200, vec![reply_sse("Hello")]);
+    a.cfg.ollama_port = port;
+    a.edit_draft(voice::Edit::English);
+    drain(&mut a).await;
+    third.join().unwrap();
+    assert_eq!(a.voice.original.as_deref(), Some("Привет"));
+    assert_eq!(a.transcript, "Hello");
+    assert!(a.history.is_empty() && a.voice.retry.is_none());
+}
+
+#[tokio::test]
+async fn wav_import_waits_for_confirmation_and_keeps_draft() {
+    let mut a = app();
+    let path = std::env::temp_dir().join(format!("zero-model-{}-import.wav", std::process::id()));
+    std::fs::write(&path, audio::wav(&vec![900; audio::RATE], false).unwrap()).unwrap();
+    a.load_wav(path.clone());
+    drain(&mut a).await;
+    std::fs::remove_file(path).unwrap();
+    assert!(a.transcript.is_empty() && a.voice.imported.is_some());
+    let (port, request) = server(200, r#"{"text":"Открой Steam"}"#);
+    a.cfg.whisper_port = port;
+    a.allow = true;
+    a.transcribe_file();
+    drain(&mut a).await;
+    assert_eq!(a.transcript, "Открой Steam");
+    assert!(a.output.is_empty() && a.history.is_empty() && a.voice.imported.is_none());
+    request.join().unwrap();
+}
+
+#[tokio::test]
+async fn dictation_limit_keeps_recording_until_confirmed() {
+    let mut a = app();
+    a.mode = Some(Mode::Dictate);
+    a.recording = true;
+    let (tx, rx) = mpsc::channel();
+    a.target = Some(tx);
+    a.audio(vec![0; audio::DICTATION_LIMIT]);
+    assert!(a.voice.imported.is_some() && !a.recording && !a.busy);
+    assert!(a.target.is_none() && rx.try_recv().is_err());
+    a.cancel();
+    assert!(a.voice.imported.is_none());
+}
+
+#[tokio::test]
+async fn late_audio_and_expired_wake_do_not_start_new_requests() {
+    let mut a = app();
+    a.cfg.wake = true;
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    let ctx = a.bus.ctx.clone();
+    a.accept_transcript("Okay, Kinny!".into());
+    a.voice.armed_until = Some(Instant::now());
+    a.bus.send(Event::SpeechStarted(a.capture_id));
+    a.events(&ctx);
+    a.accept_transcript("Открой Steam".into());
+    a.events(&ctx);
+    assert!(a.output.is_empty() && a.transcript.is_empty() && !a.busy);
+    let cid = a.capture_id;
+    let id = a.id();
+    a.cancel();
+    a.bus.send(Event::MicSample(id, vec![3200; audio::RATE]));
+    a.bus
+        .send(Event::PartialAudio(cid, vec![3200; audio::RATE]));
+    a.bus.send(Event::Audio(cid, vec![3200; audio::RATE]));
+    a.events(&ctx);
+    assert!(a.voice.sample.is_none() && a.voice.worker.is_none() && !a.busy);
+}
+
+#[tokio::test]
+async fn quiet_live_continues_and_caps_are_checked() {
+    let mut a = app();
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    let (port, first) = server(200, r#"{"text":"[silence]"}"#);
+    a.cfg.whisper_port = port;
+    a.audio(vec![1200; audio::RATE]);
+    drain(&mut a).await;
+    first.join().unwrap();
+    assert!(a.recording && !a.busy && a.transcript.is_empty() && a.history.is_empty());
+    a.cfg.speech = Speech::Ollama;
+    let (port, check) = server(200, r#"{"capabilities":["completion","vision","audio"]}"#);
+    a.cfg.ollama_port = port;
+    assert!(a
+        .api
+        .audio_model(&a.cfg)
+        .await
+        .unwrap()
+        .contains("Аудио поддерживается"));
+    let request = check.join().unwrap();
+    assert!(request.starts_with(b"POST /api/show "));
+    assert!(!request.windows(4).any(|part| part == b"RIFF"));
+    let (port, check) = server(200, r#"{"capabilities":["completion","vision"]}"#);
+    a.cfg.ollama_port = port;
+    assert!(a.api.audio_model(&a.cfg).await.is_err());
+    check.join().unwrap();
+}
+
+#[tokio::test]
+async fn whisper_auto_language_and_vocabulary() {
+    let mut a = app();
+    let (port, request) = server(200, r#"{"text":"Kinny"}"#);
+    a.cfg.whisper_port = port;
+    a.cfg.language.clear();
+    a.cfg.dictionary = "Kinny, Zero Model".into();
+    assert_eq!(
+        a.api.transcribe(&a.cfg, &[900; audio::RATE]).await.unwrap(),
+        "Kinny"
+    );
+    let bytes = request.join().unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("name=\"language\"\r\n\r\nauto"));
+    assert!(body.contains("name=\"prompt\"\r\n\r\nKinny, Zero Model"));
+    assert!(body.starts_with("POST /inference "));
+    assert!(!body.to_ascii_lowercase().contains("authorization:"));
+}
+
+#[tokio::test]
+#[ignore = "requires whisper.cpp b5907 and two synthetic WAV files, see CODE_MAP_RU"]
+async fn installed_whisper_smoke() {
+    let mut a = app();
+    if std::env::var_os("ZERO_VERIFY_PROFILE").is_some() {
+        a.cfg = Settings::load().unwrap();
+        assert!(a.cfg.offline && a.cfg.whisper_managed && a.cfg.preview);
+        assert_eq!(a.cfg.speech, Speech::Whisper);
+        assert_eq!(a.cfg.chat, Chat::Ollama);
+        assert_eq!(a.cfg.language, "ru");
+        eprintln!("Local profile verified");
+    } else {
+        a.cfg.whisper_managed = true;
+        a.cfg.whisper_cpu = std::env::var_os("ZERO_TEST_CPU").is_some();
+    }
+    let mut results = Vec::new();
+    for lang in ["ru", "ru", "en", ""] {
+        let file = if lang == "ru" {
+            "target/ru-test.wav"
+        } else {
+            "target/voice-test.wav"
+        };
+        let pcm = audio::import_wav(std::path::Path::new(file)).unwrap();
+        a.cfg.language = lang.into();
+        let t = Instant::now();
+        let text = voice::dictate(&a.api, &a.cfg, &pcm, |_| {}).await.unwrap();
+        eprintln!("{lang:?} {:?} {text}", t.elapsed());
+        results.push((lang, text.to_lowercase()));
+    }
+    assert!(a.api.audio_model(&a.cfg).await.unwrap().contains("готов"));
+    a.api.reset_whisper();
+    for (lang, lower) in results {
+        if lang == "ru" {
+            let reference="радуга атмосферное оптическое и метеорологическое явление наблюдаемое при освещении ярким источником света множества водяных капель";
+            let words: Vec<_> = lower
+                .split(|c: char| !c.is_alphabetic())
+                .filter(|w| !w.is_empty())
+                .collect();
+            assert_eq!(words.len(), reference.split_whitespace().count());
+            let differences: Vec<_> = reference
+                .split_whitespace()
+                .zip(words)
+                .filter(|(want, got)| want != got)
+                .collect();
+            eprintln!("Russian reference differences (expected, actual): {differences:?}");
+            // Turbo Q5 drops the soft sign in the final word of this Piper clip.
+            // Count this as an error, even when the pipeline test passes.
+            assert!(differences.is_empty() || differences == [("капель", "капел")]);
+        } else {
+            assert!(lower.contains("calculator") && lower.contains("green"));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a running local Ollama model and the synthetic WAV described in CODE_MAP_RU"]
+async fn installed_ollama_smoke() {
+    let mut a = app();
+    a.cfg.speech = Speech::Ollama;
+    a.cfg.language = "en".into();
+    let model = std::env::var("ZERO_TEST_MODEL").unwrap_or_else(|_| "gemma4:e4b".into());
+    if std::env::var_os("ZERO_VERIFY_PROFILE").is_some() {
+        let profile = Settings::load().unwrap();
+        assert!(profile.offline && profile.preview);
+        assert_eq!(profile.speech, Speech::Ollama);
+        assert_eq!(profile.chat, Chat::Ollama);
+        assert_eq!(profile.for_screen().chat, Chat::Ollama);
+        assert_eq!(profile.speech_model(), model);
+        assert_eq!(profile.chat_model(), model);
+        assert_eq!(profile.for_screen().chat_model(), model);
+        assert_eq!(profile.ollama_port, 11434);
+        assert_eq!(profile.language, "ru");
+        a.cfg = profile;
+        a.cfg.language = "en".into();
+        eprintln!("Local profile verified");
+    } else {
+        a.cfg.ollama_stt = model.clone();
+        a.cfg.ollama = model.clone();
+    }
+    assert!(a.api.models(&a.cfg).await.unwrap().contains(&model));
+    eprintln!("{}", a.api.audio_model(&a.cfg).await.unwrap());
+    let t = Instant::now();
+    let pcm = audio::import_wav(std::path::Path::new("target/voice-test.wav")).unwrap();
+    let text = voice::dictate(&a.api, &a.cfg, &pcm, |_| {}).await.unwrap();
+    eprintln!("Speech {:?} · {text}", t.elapsed());
+    assert!(text.to_lowercase().contains("calculator") && text.to_lowercase().contains("green"));
+    a.cfg.language = "ru".into();
+    let t = Instant::now();
+    let pcm = audio::import_wav(std::path::Path::new("target/ru-test.wav")).unwrap();
+    let russian = voice::dictate(&a.api, &a.cfg, &pcm, |_| {})
+        .await
+        .unwrap()
+        .to_lowercase();
+    eprintln!(
+        "Russian {:?} · {} chars",
+        t.elapsed(),
+        russian.chars().count()
+    );
+    let reference="радуга атмосферное оптическое и метеорологическое явление наблюдаемое при освещении ярким источником света множества водяных капель";
+    let tokens: Vec<_> = russian
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|x| !x.is_empty())
+        .collect();
+    let hits = reference
+        .split_whitespace()
+        .filter(|word| tokens.contains(word))
+        .count();
+    eprintln!(
+        "Russian reference words present {hits}/15, output words {}",
+        tokens.len()
+    );
+    let t = Instant::now();
+    let ru = a
+        .api
+        .edit_draft(&a.cfg, &text, voice::Edit::Russian)
+        .await
+        .unwrap();
+    eprintln!("Translation {:?} · {ru}", t.elapsed());
+    assert!(ru.to_lowercase().contains("калькулятор"));
+    let t = Instant::now();
+    vision::probe(&a.api, &a.cfg).await.unwrap();
+    eprintln!("Color bars {:?}", t.elapsed());
+    for word in ["радуга", "атмосферное", "капель"] {
+        assert!(tokens.contains(&word), "Missing {word}");
+    }
+}

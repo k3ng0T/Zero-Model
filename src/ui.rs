@@ -26,6 +26,9 @@ pub fn style(ctx: &Context) {
     }
     ctx.set_style(style);
 }
+pub(crate) fn voice_overlay_id() -> ViewportId {
+    ViewportId::from_hash_of("voice")
+}
 fn card(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
     Frame::new()
         .corner_radius(12)
@@ -174,24 +177,20 @@ impl eframe::App for App {
                 .with_active(false)
                 .with_always_on_top()
                 .with_mouse_passthrough(true);
-            ctx.show_viewport_deferred(
-                ViewportId::from_hash_of("voice"),
-                viewport,
-                move |ctx, _| {
-                    CentralPanel::default()
-                        .frame(Frame::new().fill(PANEL).inner_margin(13))
-                        .show(ctx, |ui| {
-                            ui.horizontal(|ui| {
-                                title(ui, "ZERO");
-                                ui.add(Label::new(&status).truncate());
-                            });
-                            ui.add(ProgressBar::new(level).fill(MINT).desired_height(4.));
-                            if !preview.is_empty() {
-                                ui.label(&preview);
-                            }
+            ctx.show_viewport_deferred(voice_overlay_id(), viewport, move |ctx, _| {
+                CentralPanel::default()
+                    .frame(Frame::new().fill(PANEL).inner_margin(13))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            title(ui, "ZERO");
+                            ui.add(Label::new(&status).truncate());
                         });
-                },
-            );
+                        ui.add(ProgressBar::new(level).fill(MINT).desired_height(4.));
+                        if !preview.is_empty() {
+                            ui.label(&preview);
+                        }
+                    });
+            });
         }
     }
 }
@@ -650,7 +649,7 @@ impl App {
                 hint(ui, &self.message);
             }
             ui.checkbox(&mut self.draft.preview,"Оставлять диктовку в черновике").on_hover_text("Снимите галочку для ввода по горячей клавише в поддерживаемых полях. Enter автоматически не отправляется.");
-            ui.checkbox(&mut self.draft.paragraphs,"Преобразовывать «новая строка» и «новый абзац»").on_hover_text("Только в диктовке. Также распознаются new line и new paragraph. В неподдерживаемом поле останется черновик.");
+            ui.checkbox(&mut self.draft.paragraphs,"Преобразовывать «новая строка» и «новый абзац»").on_hover_text("Только при диктовке. Также работают «с новой строки», «на новой строке», «в новом абзаце», «с нового абзаца», new line и new paragraph. Остальные слова сохраняются. В неподдерживаемом поле останется черновик.");
             ui.checkbox(&mut self.draft.noisy_room,"Шумная комната").on_hover_text("Убирает низкочастотный гул и повышает порог активации Live. Для тихой речи отключите.");
             if self.draft.speech.local() {
                 ui.checkbox(&mut self.draft.partials,"Предварительный текст во время речи").on_hover_text("Раз в две секунды локальная модель получает до восьми секунд речи. Возможна дополнительная нагрузка. Только итоговый текст передаётся дальше.");

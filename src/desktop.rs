@@ -198,16 +198,17 @@ impl Target {
     }
     pub fn insert(&self, text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
         let text = text.replace("\r\n", "\n");
-        let multiline = text.contains('\n');
-        ensure!(safe_text(&text, self.exe=="notepad.exe"), "Не удалось безопасно вставить текст. Абзацы поддерживает только Блокнот. Полный текст в черновике.");
+        let method = insertion_method(&self.exe, &text)?;
         for _ in 0..50 {
             if !modifiers() || cancelled() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        if multiline {
-            return self.notepad_paragraphs(&text, cancelled);
+        if method == Insertion::Notepad {
+            // A successful SendInput count did not mean Notepad inserted the
+            // right characters. Never retry with keys after a native edit.
+            return self.insert_notepad(&text, cancelled);
         }
         let mut chars = text.chars().peekable();
         let mut inputs = Vec::with_capacity(64);
@@ -236,7 +237,7 @@ impl Target {
         }
         Ok(())
     }
-    fn notepad_paragraphs(&self, text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
+    fn insert_notepad(&self, text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
         self.check()?;
         unsafe {
             let edit = self.element.CurrentNativeWindowHandle()?;
@@ -246,15 +247,20 @@ impl Target {
             let mut pid = 0;
             GetWindowThreadProcessId(edit, Some(&mut pid));
             ensure!(
+                !edit.0.is_null() && (class == "edit" || class.starts_with("richedit")),
+                "Не удалось подтвердить редактор Блокнота. Текст в черновике."
+            );
+            ensure!(
                 self.exe == "notepad.exe"
-                    && !edit.0.is_null()
-                    && (class == "edit" || class.starts_with("richedit"))
                     && IsChild(HWND(self.hwnd as _), edit).as_bool()
                     && pid != 0
                     && pid == self.element.CurrentProcessId()? as u32
-                    && executable(edit.0 as isize)? == "notepad.exe"
-                    && GetWindowLongW(edit, GWL_STYLE) & (ES_MULTILINE | ES_READONLY)
-                        == ES_MULTILINE,
+                    && executable(edit.0 as isize)? == "notepad.exe",
+                "Поле не принадлежит выбранному Блокноту. Текст в черновике."
+            );
+            ensure!(
+                GetWindowLongW(edit, GWL_STYLE) & (ES_MULTILINE | ES_READONLY | ES_PASSWORD)
+                    == ES_MULTILINE,
                 "Нужно доступное многострочное поле Блокнота. Текст в черновике."
             );
             self.check()?;
@@ -266,10 +272,28 @@ impl Target {
                 "Цель изменилась"
             );
             replace_selection(edit, text, || {
-                !cancelled() && !modifiers() && foreground() == self.hwnd && self.check().is_ok()
+                self.check().is_ok()
+                    && self.element.CurrentNativeWindowHandle().ok() == Some(edit)
+                    && !cancelled()
+                    && !modifiers()
+                    && foreground() == self.hwnd
             })
         }
     }
+}
+#[derive(Debug, PartialEq)]
+enum Insertion {
+    Notepad,
+    UnicodeKeys,
+}
+fn insertion_method(exe: &str, text: &str) -> Result<Insertion> {
+    let notepad = exe == "notepad.exe";
+    ensure!(safe_text(text, notepad), "Не удалось безопасно вставить текст. Абзацы поддерживает только Блокнот. Полный текст в черновике.");
+    Ok(if notepad {
+        Insertion::Notepad
+    } else {
+        Insertion::UnicodeKeys
+    })
 }
 fn replace_selection(edit: HWND, text: &str, active: impl Fn() -> bool) -> Result<()> {
     // A system edit message carries the UTF-16 text without keyboard input or the clipboard.
@@ -609,6 +633,57 @@ mod tests {
             if tool.action.needs_window() {
                 assert!(execute(&tool.action, None, || false).is_err());
             }
+        }
+    }
+    #[test]
+    fn notepad_uses_native_edit_for_single_and_multiple_lines() {
+        for text in [
+            "Блокнот и напиши 42.",
+            "Тест 4444 ... 🐱",
+            "Открой калькулятор\nВторая строка",
+        ] {
+            assert_eq!(
+                insertion_method("notepad.exe", text).unwrap(),
+                Insertion::Notepad
+            );
+        }
+        assert_eq!(
+            insertion_method("code.exe", "42").unwrap(),
+            Insertion::UnicodeKeys
+        );
+        assert!(insertion_method("code.exe", "a\nb").is_err());
+        assert!(insertion_method("notepad.exe", "a\tb").is_err());
+    }
+    #[test]
+    fn native_edit_preserves_selection_boundaries_and_exact_digits() {
+        const EM_SETSEL: u32 = 0xb1;
+        unsafe {
+            let edit = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                w!("До --- после"),
+                WS_POPUP | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32),
+                0,
+                0,
+                650,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SendMessageW(edit, EM_SETSEL, WPARAM(3), LPARAM(6));
+            let text = "Пиши 42. Длинная строка 144, 4444 и 17. 🐱";
+            let sent = replace_selection(edit, text, || true);
+            let mut buf = [0u16; 160];
+            let n = GetWindowTextW(edit, &mut buf);
+            DestroyWindow(edit).unwrap();
+            sent.unwrap();
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..n as usize]),
+                format!("До {text} после")
+            );
         }
     }
     #[test]

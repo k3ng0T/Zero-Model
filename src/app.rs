@@ -197,6 +197,11 @@ impl App {
             self.timer = OperationTime::Finished(started.elapsed());
         }
         if self.overlay && !self.recording {
+            // The detached voice viewport can otherwise keep the last
+            // recording status even after the main window has finished.
+            self.bus
+                .ctx
+                .request_repaint_of(crate::ui::voice_overlay_id());
             self.hide_at = Some(Instant::now() + Duration::from_secs(6))
         }
     }

@@ -80,21 +80,34 @@ pub fn paragraphs(input: &str) -> String {
         if !result.is_empty() {
             result.push('\n');
         }
-        let mut words = line.split_whitespace().peekable();
+        let mut words = line.split_whitespace();
         while let Some(word) = words.next() {
-            if let Some(second) = words.peek() {
-                let count = match (key(word).as_str(), key(second).as_str()) {
-                    ("новый", "абзац") | ("new", "paragraph") => 2,
-                    ("новая", "строка") | ("new", "line") => 1,
-                    _ => 0,
-                };
-                if count > 0 {
-                    words.next();
-                    for _ in 0..count {
-                        result.push('\n');
-                    }
-                    continue;
+            // Look ahead without consuming a partial match. Only the explicit
+            // formatting option calls this function, never the command parser.
+            let mut rest = words.clone();
+            let first = key(word);
+            let second = rest.next().map(key).unwrap_or_default();
+            let count = match (first.as_str(), second.as_str()) {
+                ("новый", "абзац") | ("new", "paragraph") => 2,
+                ("новая", "строка") | ("new", "line") => 1,
+                ("в", "новом") if rest.next().map(key).as_deref() == Some("абзаце") => {
+                    2
                 }
+                ("с", "нового") if rest.next().map(key).as_deref() == Some("абзаца") => {
+                    2
+                }
+                ("на", "новой") if rest.next().map(key).as_deref() == Some("строке") => {
+                    1
+                }
+                ("с", "новой") if rest.next().map(key).as_deref() == Some("строки") => {
+                    1
+                }
+                _ => 0,
+            };
+            if count > 0 {
+                words = rest;
+                result.push_str(if count == 2 { "\n\n" } else { "\n" });
+                continue;
             }
             if !result.is_empty() && !result.ends_with('\n') {
                 result.push(' ');
@@ -177,6 +190,21 @@ mod tests {
             paragraphs("Начало. Новый абзац, Открой Steam new line 123"),
             "Начало.\n\nОткрой Steam\n123"
         );
+    }
+    #[test]
+    fn paragraph_variants_keep_non_markers_and_commands_literal() {
+        assert_eq!(
+            paragraphs(
+                "Синий карандаш. В новом абзаце напиши 42. С новой строки Открой калькулятор"
+            ),
+            "Синий карандаш.\n\nнапиши 42.\nОткрой калькулятор"
+        );
+        assert_eq!(
+            paragraphs("А на новой строке Б с нового абзаца В"),
+            "А\nБ\n\nВ"
+        );
+        let literal = "В новом доме с новой дверью на новой улице с нового года";
+        assert_eq!(paragraphs(literal), literal);
     }
     #[test]
     fn split_at_silence_preserves_pcm() {

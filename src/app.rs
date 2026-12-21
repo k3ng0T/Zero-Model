@@ -52,6 +52,7 @@ pub struct App {
     pub commands: bool,
     pub command_filter: String,
     pub pending_commands: Option<PendingCommands>,
+    pub speech_stop: Option<Arc<AtomicBool>>,
     pub warning: String,
     pub message: String,
     bus: Bus,
@@ -124,6 +125,7 @@ impl App {
             commands: false,
             command_filter: String::new(),
             pending_commands: None,
+            speech_stop: None,
             warning,
             message: String::new(),
             bus,
@@ -145,6 +147,9 @@ impl App {
         self.gen.load(Ordering::Acquire)
     }
     fn invalidate(&mut self) {
+        if let Some(stop) = self.speech_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
         self.pending_commands = None;
         self.command_target = None;
         self.voice.stop_partial();
@@ -531,6 +536,12 @@ impl App {
             });
         });
     }
+    pub fn stop_speaking(&mut self) {
+        if let Some(stop) = &self.speech_stop {
+            stop.store(true, Ordering::Release);
+            self.status = "Останавливаю озвучивание".into();
+        }
+    }
     fn answer(&mut self, text: String) {
         self.output = text.clone();
         if self.screen.connected {
@@ -562,6 +573,8 @@ impl App {
             let bus = self.bus.clone();
             self.busy = true;
             self.status = "Озвучиваю ответ".into();
+            let stop = Arc::new(AtomicBool::new(false));
+            self.speech_stop = Some(stop.clone());
             let (language, rate, volume) = (
                 self.cfg.tts_language.clone(),
                 self.cfg.tts_rate,
@@ -569,13 +582,15 @@ impl App {
             );
             thread::spawn(move || {
                 let r = desktop::speak(&text, &language, rate, volume, || {
-                    gen.load(Ordering::Acquire) != id
+                    stop.load(Ordering::Acquire) || gen.load(Ordering::Acquire) != id
                 });
                 mute.store(false, Ordering::Release);
-                bus.send(match r {
-                    Ok(()) => Event::Result(id, "Ответ готов".into()),
-                    Err(e) => Event::Result(id, format!("Не удалось озвучить ответ. {e}")),
-                });
+                let msg = match r {
+                    Ok(()) if stop.load(Ordering::Acquire) => "Озвучивание остановлено".into(),
+                    Ok(()) => "Ответ готов".into(),
+                    Err(e) => format!("Не удалось озвучить ответ. {e}"),
+                };
+                bus.send(Event::Spoken(id, msg));
             });
         }
     }
@@ -664,6 +679,10 @@ impl App {
                     self.finish("Речь не распознана · продолжаю слушать");
                 }
                 Event::Delta(id, t) if self.id() == id => self.output.push_str(&t),
+                Event::Spoken(id, msg) if self.id() == id && self.speech_stop.is_some() => {
+                    self.speech_stop = None;
+                    self.finish(&msg);
+                }
                 Event::Answer(id, t) if self.id() == id => self.answer(t),
                 Event::Preview(id, a) if self.id() == id => {
                     self.output = a

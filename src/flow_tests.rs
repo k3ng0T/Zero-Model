@@ -218,6 +218,94 @@ async fn chat_stream_and_catalog() {
     assert!(request.join().unwrap().starts_with(b"GET /v1/models "));
 }
 #[tokio::test]
+async fn reply_style_only_changes_chat_and_keeps_stream_text() {
+    let mut a = app();
+    for detailed in [false, true] {
+        let body="data: {\"choices\":[{\"delta\":{\"content\":\"Часть \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"два\"}}]}\n\ndata: [DONE]\n\n";
+        let (port, requests) = sequence(200, vec![body.into(), body.into()]);
+        a.cfg.ollama_port = port;
+        a.cfg.detailed_answers = detailed;
+        let mut partial = String::new();
+        let text = a
+            .api
+            .reply(&a.cfg, "Расскажи о луне", &[], |t| {
+                partial.push_str(&t)
+            })
+            .await
+            .unwrap();
+        assert_eq!(text, "Часть два");
+        assert_eq!(text, partial);
+        a.api
+            .edit_draft(&a.cfg, "фраза", voice::Edit::Cleanup)
+            .await
+            .unwrap();
+        let reqs = requests.join().unwrap();
+        let decode = |r: &[u8]| {
+            let i = r.windows(4).position(|p| p == b"\r\n\r\n").unwrap();
+            serde_json::from_slice::<serde_json::Value>(&r[i + 4..]).unwrap()
+        };
+        let reply = decode(&reqs[0]);
+        let draft = decode(&reqs[1]);
+        assert_eq!(reply["max_tokens"], if detailed { 2048 } else { 1024 });
+        assert_eq!(draft["max_tokens"], 1024);
+        assert!(reply["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(if detailed {
+                "detailed answer"
+            } else {
+                "one to three sentences"
+            }));
+        assert!(!draft["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("detailed answer"));
+    }
+}
+#[tokio::test]
+async fn voice_stop_preserves_live_and_ignores_old_completion() {
+    let mut a = app();
+    let ctx = a.bus.ctx.clone();
+    a.output = "Готовый ответ".into();
+    a.history.push(("Вопрос".into(), a.output.clone()));
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    a.busy = true;
+    let stop = Arc::new(AtomicBool::new(false));
+    a.speech_stop = Some(stop.clone());
+    let id = a.id();
+    a.stop_speaking();
+    assert!(stop.load(Ordering::Acquire));
+    a.bus.send(Event::Spoken(id, "Готово".into()));
+    a.events(&ctx);
+    assert!(a.recording && !a.busy && a.speech_stop.is_none());
+    assert_eq!(a.output, "Готовый ответ");
+    assert_eq!(a.history.len(), 1);
+    a.cancel();
+    a.bus.send(Event::Spoken(id, "Устарело".into()));
+    a.events(&ctx);
+    assert_eq!(a.status, "Остановлено");
+}
+#[tokio::test]
+async fn interrupted_stream_has_no_history_or_actions() {
+    for body in [
+        "data: {bad json}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Открой Steam\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"failure\"}}\n\n",
+    ] {
+        let mut a = app();
+        let (port, req) = server(200, body);
+        a.cfg.ollama_port = port;
+        a.allow = true;
+        a.input = "Что ты умеешь?".into();
+        a.submit();
+        drain(&mut a).await;
+        req.join().unwrap();
+        assert!(!a.busy && a.history.is_empty() && a.pending_commands.is_none());
+        assert!(!a.status.contains("Ответ готов"));
+    }
+}
+#[tokio::test]
 async fn failed_service_does_not_pollute_chat() {
     for code in [401, 429, 500] {
         let mut a = app();

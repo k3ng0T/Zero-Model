@@ -63,6 +63,7 @@ pub struct Settings {
     pub local_port: u16,
     pub language: String,
     pub english: bool,
+    pub detailed_answers: bool,
     pub dictionary: String,
     pub microphone: String,
     pub preview: bool,
@@ -101,6 +102,7 @@ impl Default for Settings {
             local_port: 1234,
             language: "ru".into(),
             english: false,
+            detailed_answers: false,
             dictionary: String::new(),
             microphone: String::new(),
             preview: true,
@@ -349,6 +351,7 @@ mod tests {
     #[test]
     fn config_roundtrip() {
         let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.detailed_answers);
         assert!(s.validate().is_ok());
         assert!(!serde_json::to_string(&s).unwrap().contains("API_KEY"));
     }

@@ -46,6 +46,7 @@ enum Event {
     Quiet(u64),
     Delta(u64, String),
     Answer(u64, String),
+    Spoken(u64, String),
     Preview(u64, Vec<Action>),
     Result(u64, String),
     Error(u64, String),

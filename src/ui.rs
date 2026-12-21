@@ -285,6 +285,7 @@ impl App {
                         .on_hover_text("Слушает непрерывно. Каждая фраза после паузы передаётся выбранному сервису. Команды только в предпросмотре.")
                         .clicked(){self.start(Mode::Live,0)}
                 }
+                if self.speech_stop.is_some() && ui.button("Прервать озвучку").on_hover_text("Сохранить ответ и продолжить Live. Esc останавливает весь сеанс.").clicked(){self.stop_speaking()}
                 if ui.add_enabled(self.recording||self.busy,Button::new("Стоп · Esc")).clicked(){self.cancel()}
             });
             if self.cfg.tts {
@@ -442,7 +443,7 @@ impl App {
                     TextEdit::multiline(&mut self.transcript)
                         .desired_rows(rows)
                         .desired_width(f32::INFINITY)
-                        .interactive(!self.busy),
+                        .interactive(!self.busy && self.pending_commands.is_none()),
                 );
                 if self.mode == Some(Mode::Dictate) && !self.busy && !self.recording {
                     self.draft_tools(ui);
@@ -664,6 +665,11 @@ impl App {
                 ui.selectable_value(&mut self.draft.english, false, "Русский");
                 ui.selectable_value(&mut self.draft.english, true, "English");
                 ui.checkbox(&mut self.draft.tts, "Озвучивать голосом Windows");
+            });
+            ui.horizontal_wrapped(|ui|{
+                ui.label("Длина ответа в чате");
+                ui.selectable_value(&mut self.draft.detailed_answers,false,"Коротко").on_hover_text("Просить модель уложиться в 1–3 предложения.");
+                ui.selectable_value(&mut self.draft.detailed_answers,true,"Подробно").on_hover_text("Попросить объяснение с шагами и примером. Может увеличить задержку и расход токенов. Диктовка и экран не меняются.");
             });
             if self.draft.tts {
                 ui.horizontal_wrapped(|ui| {

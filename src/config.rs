@@ -6,6 +6,12 @@ use windows::{
     Win32::Security::Credentials::*,
 };
 
+pub const GROQ_STT: &str = "whisper-large-v3-turbo";
+pub const GROQ_CHAT: &str = "openai/gpt-oss-120b";
+pub const GROQ_FAST: &str = "openai/gpt-oss-20b";
+pub const GROQ_VISION: &str = "qwen/qwen3.8-27b";
+pub const ROUTER_FREE: &str = "openai/gpt-oss-120b:free";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Speech {
     Groq,
@@ -82,7 +88,7 @@ impl Default for Settings {
             chat: Chat::Off,
             vision_provider: Chat::Off,
             vision_model: String::new(),
-            groq_stt: "whisper-large-v3-turbo".into(),
+            groq_stt: GROQ_STT.into(),
             router_stt: "openai/whisper-1".into(),
             local_stt: "whisper-1".into(),
             whisper_managed: false,
@@ -93,8 +99,8 @@ impl Default for Settings {
             noisy_room: false,
             speaker_mode: false,
             paragraphs: false,
-            groq_chat: "llama-3.3-70b-versatile".into(),
-            router_chat: "openai/gpt-4o-mini".into(),
+            groq_chat: GROQ_CHAT.into(),
+            router_chat: ROUTER_FREE.into(),
             ollama: "gemma4:e4b".into(),
             local_chat: "local-model".into(),
             whisper_port: 8081,
@@ -117,6 +123,38 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Only applied on explicit selection. Connecting a screen is a separate action.
+    pub fn use_groq(&mut self) {
+        self.offline = false;
+        self.speech = Speech::Groq;
+        self.groq_stt = GROQ_STT.into();
+        self.wake = false;
+        self.partials = false;
+        self.chat = Chat::Groq;
+        self.groq_chat = GROQ_CHAT.into();
+        self.vision_provider = Chat::Groq;
+        self.vision_model = GROQ_VISION.into();
+    }
+
+    pub fn uses_groq(&self) -> bool {
+        self.speech == Speech::Groq || self.chat == Chat::Groq || self.vision_provider == Chat::Groq
+    }
+
+    pub fn missing_groq_models(&self, available: &[String]) -> Vec<&str> {
+        [
+            (self.speech == Speech::Groq, self.groq_stt.as_str()),
+            (self.chat == Chat::Groq, self.groq_chat.as_str()),
+            (
+                self.vision_provider == Chat::Groq,
+                self.vision_model.as_str(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, model)| enabled.then_some(model.trim()))
+        .filter(|model| !available.iter().any(|id| id == model))
+        .collect()
+    }
+
     pub fn for_screen(&self) -> Self {
         let mut profile = self.clone();
         if self.vision_provider != Chat::Off {
@@ -321,6 +359,51 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn groq_profile_replaces_local_inference_only_on_request() {
+        let mut s = Settings {
+            speech: Speech::Whisper,
+            whisper_managed: true,
+            offline: true,
+            chat: Chat::Ollama,
+            ollama: "local-custom".into(),
+            wake: true,
+            partials: true,
+            preview: false,
+            microphone: "Realtek".into(),
+            groq_chat: "old-id".into(),
+            groq_stt: "old-stt".into(),
+            ..Default::default()
+        };
+        assert!(!s.uses_groq());
+        s.use_groq();
+        let s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        s.validate().unwrap();
+        assert!(s.uses_groq() && !s.offline && !s.partials && !s.wake);
+        assert_eq!(s.speech, Speech::Groq);
+        assert_eq!(s.speech_model(), GROQ_STT);
+        assert_eq!(s.chat, Chat::Groq);
+        assert_eq!(s.chat_model(), GROQ_CHAT);
+        assert_eq!(s.for_screen().chat, Chat::Groq);
+        assert_eq!(s.for_screen().chat_model(), GROQ_VISION);
+        assert!(s.whisper_managed && !s.preview);
+        assert_eq!(s.ollama, "local-custom");
+        assert_eq!(s.microphone, "Realtek");
+    }
+
+    #[test]
+    fn groq_catalog_only_checks_selected_services() {
+        let mut s = Settings::default();
+        s.use_groq();
+        assert_eq!(
+            s.missing_groq_models(&[GROQ_CHAT.into()]),
+            [GROQ_STT, GROQ_VISION]
+        );
+        s.speech = Speech::Whisper;
+        s.vision_provider = Chat::Off;
+        assert!(s.missing_groq_models(&[GROQ_CHAT.into()]).is_empty());
+    }
+
     #[test]
     fn offline_cannot_select_cloud() {
         let mut s = Settings {

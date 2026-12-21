@@ -1,7 +1,7 @@
 use crate::{
     api::Api,
     audio::{self, RATE},
-    config::Settings,
+    config::{Settings, Speech},
 };
 use anyhow::{ensure, Result};
 use std::{
@@ -123,12 +123,18 @@ pub fn paragraphs(input: &str) -> String {
 }
 
 // Select the quietest 100 ms near each boundary. Never overlap or drop PCM samples.
-fn chunks(mut pcm: &[i16]) -> Vec<&[i16]> {
+fn chunks(mut pcm: &[i16], speech: Speech) -> Vec<&[i16]> {
+    // Fit the existing 90 s WAV budget, reducing Groq requests per long dictation.
+    let limit = if speech == Speech::Groq {
+        audio::LIMIT
+    } else {
+        RATE * 28
+    };
     let mut out = Vec::new();
-    while pcm.len() > RATE * 28 {
-        let start = RATE * 22;
+    while pcm.len() > limit {
+        let start = limit - RATE * 6;
         let step = RATE / 10;
-        let offset = pcm[start..RATE * 28]
+        let offset = pcm[start..limit]
             .chunks_exact(step)
             .enumerate()
             .min_by_key(|(_, block)| block.iter().map(|&x| i64::from(x).pow(2)).sum::<i64>())
@@ -150,7 +156,7 @@ pub async fn dictate(
     pcm: &[i16],
     mut progress: impl FnMut(String),
 ) -> Result<String> {
-    let parts = chunks(pcm);
+    let parts = chunks(pcm, cfg.speech);
     let mut text = String::new();
     for part in parts.iter().filter(|p| audio::voiced(p)) {
         let piece = api.transcribe(cfg, part).await?;
@@ -210,9 +216,23 @@ mod tests {
     fn split_at_silence_preserves_pcm() {
         let mut pcm = vec![800; RATE * 70];
         pcm[RATE * 24..RATE * 25].fill(0);
-        let parts = chunks(&pcm);
+        let parts = chunks(&pcm, Speech::Whisper);
         assert!((RATE * 24..RATE * 25).contains(&parts[0].len()));
         assert!(parts.iter().all(|p| p.len() <= RATE * 28));
         assert_eq!(parts.concat(), pcm);
+    }
+    #[test]
+    fn groq_reduces_requests_without_losing_samples() {
+        let pcm = vec![700; audio::DICTATION_LIMIT];
+        assert_eq!(chunks(&pcm[..audio::LIMIT], Speech::Groq).len(), 1);
+        let parts = chunks(&pcm, Speech::Groq);
+        assert!((7..=8).contains(&parts.len()));
+        assert!(parts
+            .iter()
+            .all(|part| !part.is_empty() && part.len() <= audio::LIMIT));
+        assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), pcm.len());
+        for speech in [Speech::Ollama, Speech::OpenRouter, Speech::Whisper] {
+            assert_eq!(chunks(&pcm[..RATE * 29], speech).len(), 2);
+        }
     }
 }

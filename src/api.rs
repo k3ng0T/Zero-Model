@@ -1,9 +1,9 @@
-use crate::config::{Chat, Service, Settings, Speech};
+use crate::config::{Chat, Service, Settings, Speech, GROQ_CHAT, GROQ_FAST, GROQ_VISION};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{
     multipart::{Form, Part},
-    Client, RequestBuilder, Response,
+    Client, Method, RequestBuilder, Response,
 };
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -26,10 +26,14 @@ impl std::error::Error for NoSpeech {}
 pub struct Api {
     client: Client,
     whisper: crate::whisper::Manager,
+    #[cfg(test)]
+    pub groq_test_port: Option<u16>,
 }
 impl Api {
     pub fn new() -> Result<Self> {
         Ok(Self {
+            #[cfg(test)]
+            groq_test_port: None,
             whisper: Default::default(),
             client: Client::builder()
                 .no_proxy()
@@ -38,6 +42,19 @@ impl Api {
                 .timeout(Duration::from_secs(90))
                 .build()?,
         })
+    }
+    fn groq(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        #[cfg(test)]
+        if let Some(port) = self.groq_test_port {
+            return Ok(self
+                .client
+                .request(method, format!("http://127.0.0.1:{port}/openai/v1/{path}"))
+                .bearer_auth("test-only"));
+        }
+        Ok(self
+            .client
+            .request(method, format!("{GROQ}/{path}"))
+            .bearer_auth(Service::Groq.read()?))
     }
     pub async fn transcribe(&self, s: &Settings, pcm: &[i16]) -> Result<String> {
         s.check_speech()?;
@@ -71,9 +88,7 @@ impl Api {
                 form = form.text("prompt", s.dictionary.trim().to_owned());
             }
             if s.speech == Speech::Groq {
-                self.client
-                    .post(format!("{GROQ}/audio/transcriptions"))
-                    .bearer_auth(Service::Groq.read()?)
+                self.groq(Method::POST, "audio/transcriptions")?
                     .multipart(form)
             } else if s.speech == Speech::Ollama {
                 self.client
@@ -123,24 +138,25 @@ impl Api {
         Ok(text.to_string())
     }
     fn request(&self, s: &Settings, models: bool) -> Result<RequestBuilder> {
-        let (base, service) = match s.chat {
-            Chat::Off => bail!("Чат выключен"),
-            Chat::Groq => (GROQ.to_owned(), Some(Service::Groq)),
-            Chat::OpenRouter => (ROUTER.to_owned(), Some(Service::OpenRouter)),
-            Chat::Ollama => (format!("http://127.0.0.1:{}/v1", s.ollama_port), None),
-            Chat::Local => (format!("http://127.0.0.1:{}/v1", s.local_port), None),
-        };
         ensure!(
-            !s.offline || service.is_none(),
+            !s.offline || !matches!(s.chat, Chat::Groq | Chat::OpenRouter),
             "Разрешены только локальные модели"
         );
-        let req = if models {
-            self.client.get(format!("{base}/models"))
+        let (method, path) = if models {
+            (Method::GET, "models")
         } else {
-            self.client.post(format!("{base}/chat/completions"))
+            (Method::POST, "chat/completions")
         };
-        Ok(if let Some(key) = service {
-            req.bearer_auth(key.read()?)
+        let base = match s.chat {
+            Chat::Off => bail!("Чат выключен"),
+            Chat::Groq => return self.groq(method, path),
+            Chat::OpenRouter => ROUTER.to_owned(),
+            Chat::Ollama => format!("http://127.0.0.1:{}/v1", s.ollama_port),
+            Chat::Local => format!("http://127.0.0.1:{}/v1", s.local_port),
+        };
+        let req = self.client.request(method, format!("{base}/{path}"));
+        Ok(if s.chat == Chat::OpenRouter {
+            req.bearer_auth(Service::OpenRouter.read()?)
         } else if s.chat == Chat::Ollama && !models {
             req.timeout(OLLAMA_INFERENCE_TIMEOUT)
         } else {
@@ -274,8 +290,7 @@ impl Api {
     ) -> Result<String> {
         // Move image data into the request and release the JSON tree before streaming.
         let request = {
-            let mut body = json!({"model":s.chat_model(),"stream":true,"max_tokens":limit});
-            body["messages"] = Value::Array(messages);
+            let body = chat_body(s, messages, limit);
             self.request(s, false)?.json(&body)
         };
         let mut res = checked(request).await?;
@@ -312,6 +327,40 @@ impl Api {
         Ok(text)
     }
 }
+fn chat_body(s: &Settings, messages: Vec<Value>, limit: u32) -> Value {
+    let mut body = json!({"model":s.chat_model(),"stream":true});
+    body["messages"] = Value::Array(messages);
+    if s.chat == Chat::Groq {
+        body["max_completion_tokens"] = json!(limit);
+        match s.chat_model() {
+            GROQ_CHAT | GROQ_FAST => {
+                body["include_reasoning"] = json!(false);
+                body["reasoning_effort"] = json!(if s.detailed_answers { "medium" } else { "low" });
+            }
+            GROQ_VISION => body["reasoning_effort"] = json!("none"),
+            _ => {}
+        }
+    } else {
+        body["max_tokens"] = json!(limit);
+    }
+    body
+}
+
+fn rate_limit_message(headers: &reqwest::header::HeaderMap) -> String {
+    let wait = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok());
+    match wait {
+        Some(seconds) => format!(
+            "Лимит запросов исчерпан. Повторите через {} с.",
+            seconds.max(1)
+        ),
+        None => "Лимит запросов исчерпан. Повторите позже или выберите другую модель в настройках."
+            .into(),
+    }
+}
+
 async fn checked(request: RequestBuilder) -> Result<Response> {
     let res = request.send().await.map_err(|e| {
         if e.is_timeout() {
@@ -323,7 +372,7 @@ async fn checked(request: RequestBuilder) -> Result<Response> {
     match res.status().as_u16() {
         200..=299 => Ok(res),
         401 | 403 => bail!("Сервис отклонил ключ или доступ к модели"),
-        429 => bail!("Лимит запросов исчерпан. Повторите позже"),
+        429 => bail!(rate_limit_message(res.headers())),
         404 => bail!("Модель или маршрут не найдены. Проверьте сервер и имя модели"),
         400 | 415 | 422 => {
             bail!("Сервис отклонил запрос. Проверьте модель и поддержку выбранного формата данных.")
@@ -392,6 +441,63 @@ impl StreamText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn groq_stream_options_are_model_specific() {
+        let mut s = Settings::default();
+        s.use_groq();
+        for model in [GROQ_CHAT, GROQ_FAST] {
+            s.groq_chat = model.into();
+            s.detailed_answers = false;
+            let body = chat_body(&s, vec![json!({"role":"user","content":"Привет"})], 1024);
+            assert_eq!(body["messages"][0]["content"], "Привет");
+            assert_eq!(body["reasoning_effort"], "low");
+            assert_eq!(body["include_reasoning"], false);
+            assert_eq!(body["max_completion_tokens"], 1024);
+            assert!(body.get("max_tokens").is_none());
+            s.detailed_answers = true;
+            assert_eq!(chat_body(&s, vec![], 2048)["reasoning_effort"], "medium");
+        }
+        assert_eq!(
+            chat_body(&s.for_screen(), vec![], 1024)["reasoning_effort"],
+            "none"
+        );
+        s.groq_chat = "custom".into();
+        assert!(chat_body(&s, vec![], 512).get("reasoning_effort").is_none());
+        s.chat = Chat::OpenRouter;
+        s.router_chat = GROQ_CHAT.into();
+        let body = chat_body(&s, vec![], 512);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["max_tokens"], 512);
+    }
+
+    #[test]
+    fn rate_limit_only_displays_valid_retry_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(rate_limit_message(&headers).contains("позже"));
+        headers.insert("retry-after", "32".parse().unwrap());
+        assert!(rate_limit_message(&headers).contains("32 с"));
+        headers.insert("retry-after", "bad".parse().unwrap());
+        assert!(rate_limit_message(&headers).contains("позже"));
+    }
+
+    #[tokio::test]
+    #[ignore = "Uses the configured Groq key for a single GET /models, no inference"]
+    async fn groq_catalog_smoke() -> Result<()> {
+        let s = Settings::load()?;
+        ensure!(
+            !s.offline && s.chat == Chat::Groq,
+            "Сначала выберите Groq в настройках чата"
+        );
+        let ids = Api::new()?.models(&s).await?;
+        let missing = s.missing_groq_models(&ids);
+        ensure!(
+            missing.is_empty(),
+            "Нет в каталоге Groq · {}",
+            missing.join(", ")
+        );
+        Ok(())
+    }
+
     #[test]
     fn fragmented_sse() {
         let bytes=": ping\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Привет!\"}}]}\r\n\r\ndata: [DONE]\n\n".as_bytes();

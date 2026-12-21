@@ -15,7 +15,7 @@ use std::{
 
 pub const RATE: usize = 16000;
 const BLOCK: usize = RATE / 50;
-const LIMIT: usize = RATE * 90;
+pub const LIMIT: usize = RATE * 90;
 pub const DICTATION_LIMIT: usize = RATE * 600;
 
 #[derive(Default)]

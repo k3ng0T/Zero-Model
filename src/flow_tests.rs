@@ -933,6 +933,102 @@ async fn quiet_live_continues_and_caps_are_checked() {
 }
 
 #[tokio::test]
+async fn pending_key_is_not_silently_discarded_by_save() {
+    let mut a = app();
+    a.config_open = true;
+    a.draft.use_groq();
+    // Keep this test unable to write a real user profile even if the guard regresses.
+    a.draft.assistant_key = a.draft.dictate_key;
+    a.services[0] = "test-only".into();
+    a.save();
+    assert!(a.config_open && a.cfg.offline);
+    assert_eq!(a.services[0], "test-only");
+    assert!(a.message.contains("Записать") && !a.message.contains("test-only"));
+}
+
+#[tokio::test]
+async fn groq_voice_chat_and_catalog_on_loopback() {
+    use crate::config::{GROQ_CHAT, GROQ_STT, GROQ_VISION};
+    let mut a = app();
+    a.cfg.use_groq();
+    a.cfg.whisper_managed = true;
+    let (port, requests) = sequence(
+        200,
+        vec![
+            format!(
+                r#"{{"data":[{{"id":"{GROQ_CHAT}"}},{{"id":"{GROQ_STT}"}},{{"id":"{GROQ_VISION}"}}]}}"#
+            ),
+            r#"{"text":"Открой калькулятор"}"#.into(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\ndata: [DONE]\n\n".into(),
+        ],
+    );
+    a.api.groq_test_port = Some(port);
+    a.draft = a.cfg.clone();
+    a.fetch_models(false);
+    drain(&mut a).await;
+    assert!(a.message.contains("есть в каталоге"), "{}", a.message);
+    a.mode = Some(Mode::Dictate);
+    a.audio(vec![1200; audio::RATE * 30]);
+    drain(&mut a).await;
+    assert_eq!(a.transcript, "Открой калькулятор");
+    assert!(a.history.is_empty() && a.output.is_empty());
+    a.input = "Как дела?".into();
+    a.submit();
+    drain(&mut a).await;
+    assert_eq!(a.output, "Привет");
+    let received = requests.join().unwrap();
+    for req in &received {
+        assert!(String::from_utf8_lossy(&req[..req.len().min(512)])
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-only"));
+    }
+    assert!(received[0].starts_with(b"GET /openai/v1/models "));
+    let stt = String::from_utf8_lossy(&received[1]);
+    assert!(stt.starts_with("POST /openai/v1/audio/transcriptions "));
+    assert!(
+        stt.contains(GROQ_STT)
+            && stt.contains("RIFF")
+            && stt.contains("name=\"language\"\r\n\r\nru")
+    );
+    let chat = String::from_utf8_lossy(&received[2]);
+    assert!(chat.starts_with("POST /openai/v1/chat/completions "));
+    assert!(chat.contains(GROQ_CHAT) && chat.contains("Как дела?"));
+    assert!(!chat.contains("калькулятор"));
+}
+
+#[tokio::test]
+async fn groq_quota_keeps_dictation_for_manual_retry() {
+    let mut a = app();
+    a.cfg.use_groq();
+    let (port, request) = server(429, "{}");
+    a.api.groq_test_port = Some(port);
+    a.mode = Some(Mode::Dictate);
+    a.audio(vec![1200; audio::RATE]);
+    drain(&mut a).await;
+    assert!(a.status.contains("Лимит"), "{}", a.status);
+    assert!(a.voice.retry.is_some() && a.history.is_empty() && a.transcript.is_empty());
+    assert!(request
+        .join()
+        .unwrap()
+        .starts_with(b"POST /openai/v1/audio/transcriptions "));
+    a.cfg.offline = true;
+    assert!(a
+        .api
+        .models(&a.cfg)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("локальные"));
+    assert!(a
+        .api
+        .transcribe(&a.cfg, &[1; 16])
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("отключено"));
+}
+
+#[tokio::test]
 async fn whisper_auto_language_and_vocabulary() {
     let mut a = app();
     let (port, request) = server(200, r#"{"text":"Kinny"}"#);
@@ -949,6 +1045,100 @@ async fn whisper_auto_language_and_vocabulary() {
     assert!(body.contains("name=\"prompt\"\r\n\r\nKinny, Zero Model"));
     assert!(body.starts_with("POST /inference "));
     assert!(!body.to_ascii_lowercase().contains("authorization:"));
+}
+
+fn groq_fixture() -> anyhow::Result<(Settings, Vec<i16>)> {
+    let profile = Settings::load()?;
+    anyhow::ensure!(
+        !profile.offline && profile.speech == Speech::Groq && profile.chat == Chat::Groq,
+        "Сначала выберите Groq для речи и чата"
+    );
+    anyhow::ensure!(
+        std::env::var("ZERO_GROQ_PIPER").as_deref() == Ok("1"),
+        "Подтвердите синтетический WAV по инструкции в карте проекта"
+    );
+    // Never send the personal vocabulary, microphone, history or screen in this test.
+    let mut s = Settings::default();
+    s.use_groq();
+    anyhow::ensure!(
+        profile.groq_chat == s.groq_chat
+            && matches!(
+                profile.groq_stt.as_str(),
+                crate::config::GROQ_STT | "whisper-large-v3"
+            ),
+        "Для проверки нужны модели игрового профиля"
+    );
+    s.groq_stt = profile.groq_stt;
+    let pcm = audio::import_wav(std::path::Path::new("target/ru-test.wav"))?;
+    anyhow::ensure!(pcm.len() == 189_290, "Неожиданная длина тестовой фразы");
+    Ok((s, pcm))
+}
+
+async fn measure_groq_speech(api: &Api, s: &Settings, pcm: &[i16]) -> anyhow::Result<bool> {
+    let start = Instant::now();
+    let text = voice::dictate(api, s, pcm, |_| {}).await?.to_lowercase();
+    let reference = "радуга атмосферное оптическое и метеорологическое явление наблюдаемое при освещении ярким источником света множества водяных капель";
+    let words = text
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    let differences = reference
+        .split_whitespace()
+        .zip(&words)
+        .enumerate()
+        .filter_map(|(i, (a, b))| (a != *b).then_some(i + 1))
+        .collect::<Vec<_>>();
+    let matched = words.len().min(15) - differences.len();
+    eprintln!(
+        "{} · {:?} · {matched}/15 reference words in position, {} total · mismatches {differences:?}",
+        s.groq_stt,
+        start.elapsed(),
+        words.len()
+    );
+    Ok(matched >= 13 && words.len() == 15)
+}
+
+#[tokio::test]
+#[ignore = "Compares Groq Turbo and full V3 with a synthetic Piper sample"]
+async fn groq_whisper_comparison() -> anyhow::Result<()> {
+    let (mut s, pcm) = groq_fixture()?;
+    let api = Api::new()?;
+    let ids = api.models(&s).await?;
+    let mut passed = true;
+    for model in [crate::config::GROQ_STT, "whisper-large-v3"] {
+        anyhow::ensure!(ids.iter().any(|id| id == model), "Нет модели {model}");
+        s.groq_stt = model.into();
+        passed &= measure_groq_speech(&api, &s, &pcm).await?;
+    }
+    anyhow::ensure!(passed, "Проверьте распознавание тестовой фразы");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Sends a synthetic Piper sample and a fixed question to Groq, see CODE_MAP_RU"]
+async fn groq_speech_chat_smoke() -> anyhow::Result<()> {
+    let (s, pcm) = groq_fixture()?;
+    let api = Api::new()?;
+    let speech_ok = measure_groq_speech(&api, &s, &pcm).await?;
+    let start = Instant::now();
+    let mut first = None;
+    let answer = api
+        .reply(
+            &s,
+            "Сколько будет 19 плюс 23? Ответь только цифрами.",
+            &[],
+            |_| {
+                first.get_or_insert_with(|| start.elapsed());
+            },
+        )
+        .await?;
+    eprintln!("Groq · first text {first:?} · total {:?}", start.elapsed());
+    anyhow::ensure!(
+        answer.trim().trim_end_matches('.') == "42",
+        "Неожиданный ответ чата"
+    );
+    anyhow::ensure!(speech_ok, "Проверьте распознавание тестовой фразы");
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 use crate::{
     app::App,
-    config::{Chat, Service, Speech},
+    config::{Chat, Service, Speech, GROQ_CHAT, GROQ_FAST, GROQ_STT, ROUTER_FREE},
     Mode,
 };
 use eframe::egui::*;
@@ -224,6 +224,12 @@ impl App {
         });
     }
     fn home(&mut self, ui: &mut Ui) {
+        if self.groq_missing && self.cfg.uses_groq() {
+            ui.colored_label(
+                WARN,
+                "Groq · нужен ключ. Откройте «Настройки → Ключи API» и нажмите «Записать».",
+            );
+        }
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 title(
@@ -517,12 +523,32 @@ impl App {
                 }
             }
         });
+        card(ui, |ui| {
+            title(ui, "ПРОФИЛЬ ДЛЯ ИГР");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Выбрать Groq")
+                    .on_hover_text("Разрешить облако для речи, чата и отдельно подключаемого экрана. Отключить локальные подсказки во время речи и ожидание «Окей, Кинни».")
+                    .clicked()
+                {
+                    self.cancel();
+                    self.models.clear();
+                    self.draft.use_groq();
+                    self.message = "Выбран Groq. Запишите ключ, если он ещё не добавлен, и нажмите «Сохранить».".into();
+                }
+                if !self.draft.offline && self.draft.chat == Chat::Groq
+                    && ui.add_enabled(!self.busy, Button::new("Проверить Groq"))
+                        .on_hover_text("Запросить каталог через сохранённый ключ. Без аудио, снимков и истории чата.")
+                        .clicked()
+                {
+                    self.fetch_models(false);
+                }
+            });
+            hint(ui, "Whisper Turbo для речи, GPT-OSS 120B для чата, Qwen для экрана. Groq получает аудио и запросы при использовании. Экран подключается отдельно. Действуют лимиты вашего тарифа.");
+        });
         if !self.message.is_empty() {
             ui.colored_label(WARN, &self.message);
         }
-        if !self.draft.offline {
-            hint(ui, "Для Groq и OpenRouter добавьте ключи в разделе «Ключи API» внизу. Для Ollama запустите локальный сервер с установленной моделью. После выбора модели нажмите «Сохранить».");
-        }
+        self.key_settings(ui);
         card(ui, |ui| {
             title(ui, "РАСПОЗНАВАНИЕ РЕЧИ");
             ui.horizontal_wrapped(|ui| {
@@ -584,6 +610,21 @@ impl App {
                 self.draft.wake = false;
                 self.draft.partials = false;
                 hint(ui, "Запись отправляется выбранному сервису распознавания.");
+                if self.draft.speech == Speech::Groq {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(
+                            &mut self.draft.groq_stt,
+                            GROQ_STT.into(),
+                            "Turbo · быстрее",
+                        );
+                        ui.selectable_value(
+                            &mut self.draft.groq_stt,
+                            "whisper-large-v3".into(),
+                            "Large V3 · точнее",
+                        );
+                    });
+                    hint(ui, "Диктовка до 90 секунд занимает один запрос. В Live каждая фраза расходует квоту.");
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Язык");
@@ -677,6 +718,23 @@ impl App {
                 self.models.clear();
                 self.message.clear();
             }
+            if self.draft.chat == Chat::Groq {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(
+                        &mut self.draft.groq_chat,
+                        GROQ_CHAT.into(),
+                        "GPT-OSS 120B",
+                    );
+                    ui.selectable_value(
+                        &mut self.draft.groq_chat,
+                        GROQ_FAST.into(),
+                        "GPT-OSS 20B · быстрее",
+                    );
+                });
+            } else if self.draft.chat == Chat::OpenRouter {
+                ui.selectable_value(&mut self.draft.router_chat, ROUTER_FREE.into(), "GPT-OSS 120B · Free")
+                    .on_hover_text("Нужен отдельный ключ OpenRouter. Возможны очереди и ограничения бесплатного доступа.");
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Ответы");
                 ui.selectable_value(&mut self.draft.english, false, "Русский");
@@ -765,6 +823,11 @@ impl App {
                 key(ui, "Ассистент", &mut self.draft.assistant_key);
             });
         });
+        if ui.button("Сохранить настройки").clicked() {
+            self.save()
+        }
+    }
+    fn key_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             title(ui, "КЛЮЧИ API");
             hint(ui,"Запись и удаление действуют сразу. Ключи хранятся в диспетчере учётных данных Windows. Также поддерживаются переменные среды.");
@@ -785,6 +848,9 @@ impl App {
                         self.message = match service.write(key) {
                             Ok(()) => {
                                 key.clear();
+                                if matches!(service, Service::Groq) {
+                                    self.groq_missing = false;
+                                }
                                 format!("{label} · ключ записан")
                             }
                             Err(e) => e.to_string(),
@@ -796,15 +862,17 @@ impl App {
                         .clicked()
                     {
                         self.message = match service.delete() {
-                            Ok(()) => format!("{label} · ключ удалён"),
+                            Ok(()) => {
+                                if matches!(service, Service::Groq) {
+                                    self.groq_missing = service.read().is_err();
+                                }
+                                format!("{label} · ключ удалён")
+                            }
                             Err(e) => e.to_string(),
                         };
                     }
                 });
             }
         });
-        if ui.button("Сохранить настройки").clicked() {
-            self.save()
-        }
     }
 }

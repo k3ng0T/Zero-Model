@@ -1,7 +1,7 @@
 use crate::{
     api::Api,
     audio, capture,
-    config::{Chat, Settings},
+    config::{Chat, Service, Settings},
     desktop, intent, vision, voice, Bus, Event, Hotkeys, Mode,
 };
 use eframe::egui;
@@ -31,6 +31,7 @@ pub struct App {
     pub draft: Settings,
     pub config_open: bool,
     pub services: [String; 2],
+    pub groq_missing: bool,
     pub devices: Vec<String>,
     pub models: Vec<String>,
     pub listing_vision: bool,
@@ -101,6 +102,7 @@ impl App {
         Self {
             voice: Default::default(),
             screen: Default::default(),
+            groq_missing: !cfg!(test) && cfg.uses_groq() && Service::Groq.read().is_err(),
             draft: cfg.clone(),
             cfg,
             config_open: false,
@@ -212,6 +214,10 @@ impl App {
         });
     }
     pub fn save(&mut self) {
+        if self.services.iter().any(|key| !key.trim().is_empty()) {
+            self.message = "У ключа API нажмите «Записать» или очистите поле нового ключа.".into();
+            return;
+        }
         if let Err(e) = self.draft.save() {
             self.message = e.to_string();
             return;
@@ -225,6 +231,7 @@ impl App {
             self.api.reset_whisper();
         }
         self.cfg = self.draft.clone();
+        self.groq_missing = self.cfg.uses_groq() && Service::Groq.read().is_err();
         if let Some(h) = &self.hotkeys {
             h.update(self.cfg.dictate_key, self.cfg.assistant_key);
         }
@@ -780,6 +787,15 @@ impl App {
                 Event::Models(id, models) if self.id() == id => {
                     self.finish("Список моделей загружен");
                     self.message = format!("Доступно моделей: {}", models.len());
+                    if !self.listing_vision && self.draft.chat == Chat::Groq {
+                        let missing = self.draft.missing_groq_models(&models);
+                        self.message = if missing.is_empty() {
+                            "Groq · выбранные модели есть в каталоге. Генерация не проверялась."
+                                .into()
+                        } else {
+                            format!("Groq · в каталоге нет {}", missing.join(", "))
+                        };
+                    }
                     self.models = models;
                 }
                 Event::Devices(Ok(d)) => self.devices = d,

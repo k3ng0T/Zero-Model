@@ -250,6 +250,44 @@ async fn no_stale_events_after_cancel_or_barge_in() {
     assert!(a.output.is_empty() && a.transcript.is_empty());
 }
 #[tokio::test]
+async fn local_approval_expires_and_never_leaks_into_live() {
+    let mut a = app();
+    a.allow = true;
+    for phrase in [
+        "громкость 85",
+        "открой мой ярлык",
+        "включи звук",
+        "тише и пауза",
+    ] {
+        a.input = phrase.into();
+        a.submit();
+        assert!(a.pending_commands.is_some() && !a.busy);
+        a.cancel();
+        assert!(a.pending_commands.is_none());
+    }
+    a.input = "громкость 90".into();
+    a.submit();
+    a.pending_commands.as_mut().unwrap().expires = Instant::now();
+    a.confirm_commands();
+    assert!(a.pending_commands.is_none() && !a.busy && a.status.contains("недействительно"));
+    a.mode = Some(Mode::Live);
+    a.transcript = "mute and then next track".into();
+    a.process();
+    drain(&mut a).await;
+    assert!(a.pending_commands.is_none() && a.status.contains("Предпросмотр"));
+    assert!(a.history.is_empty());
+}
+#[tokio::test]
+async fn typed_browser_command_has_no_window_and_cannot_dispatch() {
+    let mut a = app();
+    a.allow = true;
+    a.input = "new tab".into();
+    a.submit();
+    drain(&mut a).await;
+    assert!(a.status.contains("Предпросмотр") && a.output.contains("Ctrl + T"));
+    assert!(a.pending_commands.is_none() && a.history.is_empty());
+}
+#[tokio::test]
 async fn commands_are_previewed_by_default_even_with_chat() {
     let mut a = app();
     a.input = "Громкость 50".into();

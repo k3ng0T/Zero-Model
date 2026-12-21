@@ -343,43 +343,78 @@ impl App {
                 }
             });
             if !self.screen.connected {
-                ui.checkbox(&mut self.allow,"Выполнять локальные команды Windows в этом сеансе").on_hover_text("Иначе показывается только предпросмотр. Модель чата не вызывает команды. Диктовка никогда их не исполняет.");
+                if ui.checkbox(&mut self.allow,"Выполнять локальные команды Windows в этом сеансе").on_hover_text("Цепочки до 4 шагов, громкость от 80%, включение звука и свои ярлыки требуют подтверждения. В Live доступен только предпросмотр.").changed() {
+                    self.cancel();
+                }
                 if self.cfg.chat == Chat::Off && self.transcript.is_empty() {
                     hint(ui, "Попробуйте «Открой калькулятор». Для вопросов откройте «Настройки → Ассистент» и выберите модель.");
                 }
             }
         });
+        if self.pending_commands.is_some() {
+            card(ui, |ui| {
+                title(ui, "ПОДТВЕРЖДЕНИЕ ДЕЙСТВИЙ");
+                ui.label(&self.output);
+                hint(
+                    ui,
+                    "При ошибке следующие шаги остановятся. Уже выполненные действия сохранятся.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Подтвердить и выполнить").clicked() {
+                        self.confirm_commands();
+                    }
+                    if ui.button("Отменить · Esc").clicked() {
+                        self.cancel();
+                    }
+                });
+            });
+        }
         if self.commands {
             card(ui, |ui| {
                 title(ui, "ЛОКАЛЬНЫЕ КОМАНДЫ");
-                hint(
-                    ui,
-                    "Выберите пример, чтобы подставить его в строку запроса.",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (phrase, tip) in [
-                        ("Открой Блокнот", "Запустить системный Блокнот"),
-                        ("Открой Стим", "Нужен разрешённый ярлык Steam.lnk"),
-                        (
-                            "Громкость тридцать пять",
-                            "Установить громкость основного устройства",
-                        ),
-                        ("Выключи звук", "Отключить звук без изменения уровня"),
-                        ("Следующий трек", "Передать Windows мультимедийную клавишу"),
-                        ("Открой YouTube", "Открыть сайт в браузере"),
-                        (
-                            "Следующая вкладка",
-                            "Только через голосовой вызов в браузере",
-                        ),
-                        (
-                            "Прокрути вниз",
-                            "Только через голосовой вызов над исходным окном",
-                        ),
-                    ] {
-                        if ui.button(phrase).on_hover_text(tip).clicked() {
-                            self.input = phrase.into()
-                        }
+                hint(ui,"Нажмите на пример, чтобы заполнить строку. Для выполнения включите команды в этом сеансе. Live показывает только план.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.command_filter)
+                            .hint_text("Поиск по фразе или действию · RU / EN"),
+                    );
+                    if ui.button("Сбросить").clicked() {
+                        self.command_filter.clear();
                     }
+                });
+                let filter = self.command_filter.trim().to_lowercase();
+                ScrollArea::vertical().id_salt("command_catalog").max_height(260.).show(ui,|ui|{
+                let mut count = 0;
+                let mut previous = "";
+                for tool in crate::intent::TOOLS
+                    .iter()
+                    .filter(|t| filter.is_empty() || t.contains(&filter))
+                {
+                    if previous != tool.action.group() {
+                        previous = tool.action.group();
+                        ui.add_space(6.);
+                        ui.label(RichText::new(previous).color(MINT).strong());
+                    }
+                    count += 1;
+                    let (phrase, tip) = tool.example(self.cfg.english);
+                    let (other, alt) = tool.example(!self.cfg.english);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(phrase).on_hover_text(format!("{other} · {alt}")).clicked(){
+                            self.input=phrase.into();
+                            self.commands=false;
+                        }
+                        ui.label(tip);
+                        if tool.action.needs_window(){
+                            ui.colored_label(MINT,format!("Ctrl + Shift + {}",self.cfg.assistant_key))
+                                .on_hover_text("Только голосом из исходного окна. Введённый текст покажет предпросмотр.");
+                        }else if tool.action.confirmation(){
+                            ui.colored_label(WARN,"Подтверждение");
+                        }
+                    });
+                }
+                if count == 0 {
+                    hint(ui, "Совпадений нет. Попробуйте «громкость» или «tab».");
+                }
                 });
                 hint(
                     ui,

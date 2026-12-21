@@ -1,52 +1,88 @@
+mod catalog;
+pub use catalog::TOOLS;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Media {
     Toggle,
     Next,
     Previous,
+    Stop,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Browser {
+    Next,
+    Previous,
+    New,
+    First,
+    Last,
+    Address,
+    Find,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Folder {
+    Downloads,
+    Documents,
+    Pictures,
+    Desktop,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Volume(u8),
+    ReadVolume,
+    Adjust(i8),
     Mute(bool),
     Media(Media),
-    App(String),
+    App(&'static str),
+    Shortcut(String),
+    Folder(Folder),
+    Settings(&'static str),
     Site(&'static str),
-    Tab(bool),
+    Browser(Browser),
     Scroll(i32),
 }
+
 impl Action {
     pub fn describe(&self) -> String {
         match self {
             Self::Volume(v) => format!("Громкость {v}%"),
-            Self::Mute(v) => if *v {
-                "Выключить звук"
-            } else {
-                "Включить звук"
-            }
-            .into(),
-            Self::Media(Media::Next) => "Следующий трек".into(),
-            Self::Media(Media::Previous) => "Предыдущий трек".into(),
-            Self::Media(Media::Toggle) => "Пауза / воспроизведение".into(),
+            Self::Shortcut(name) => format!("Открыть ярлык {name}.lnk"),
             Self::Site(url) => format!("Открыть {url}"),
             Self::App(name) => format!("Открыть {name}"),
-            Self::Tab(next) => if *next {
-                "Следующая вкладка"
-            } else {
-                "Предыдущая вкладка"
-            }
-            .into(),
-            Self::Scroll(n) => if *n > 0 {
-                "Прокрутить вверх"
-            } else {
-                "Прокрутить вниз"
-            }
-            .into(),
+            _ => TOOLS
+                .iter()
+                .find(|t| t.action == *self)
+                .map(|t| format!("{} · {}", t.ru, t.tip_ru))
+                .unwrap_or_else(|| "Неизвестная команда".into()),
+        }
+    }
+    pub fn group(&self) -> &'static str {
+        match self {
+            Self::Volume(_)
+            | Self::ReadVolume
+            | Self::Adjust(_)
+            | Self::Mute(_)
+            | Self::Media(_) => "Звук и музыка",
+            Self::Browser(_) => "Браузер",
+            Self::Scroll(_) => "Прокрутка",
+            Self::App(_) | Self::Shortcut(_) => "Программы",
+            Self::Folder(_) | Self::Settings(_) => "Папки и Windows",
+            Self::Site(_) => "Сайты",
         }
     }
     pub fn needs_window(&self) -> bool {
-        matches!(self, Self::Tab(_) | Self::Scroll(_))
+        matches!(self, Self::Browser(_) | Self::Scroll(_))
+    }
+    pub fn confirmation(&self) -> bool {
+        matches!(
+            self,
+            Self::Volume(80..=100) | Self::Mute(false) | Self::Shortcut(_)
+        )
     }
 }
+
 fn number(text: &str) -> Option<u8> {
     let value = text
         .trim_end_matches('%')
@@ -57,6 +93,52 @@ fn number(text: &str) -> Option<u8> {
         .trim();
     if let Ok(n) = value.parse::<u8>() {
         return (n <= 100).then_some(n);
+    }
+    let clean = value.replace('-', " ");
+    let value = clean.as_str();
+    let en = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    if matches!(value, "one hundred" | "a hundred" | "hundred") {
+        return Some(100);
+    }
+    if let Some(n) = en.iter().position(|s| *s == value) {
+        return Some(n as u8);
+    }
+    let (first, last) = value.split_once(' ').unwrap_or((value, ""));
+    if let Some(n) = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ]
+    .iter()
+    .position(|s| *s == first)
+    {
+        let ones = if last.is_empty() {
+            0
+        } else {
+            en.iter()
+                .position(|s| *s == last)
+                .filter(|n| (1..10).contains(n))?
+        };
+        return Some(((n + 2) * 10 + ones) as u8);
     }
     let ru = [
         "ноль",
@@ -107,16 +189,26 @@ fn number(text: &str) -> Option<u8> {
     Some(t * 10 + n)
 }
 pub fn parse(text: &str) -> Option<Action> {
-    let s = text.trim().to_lowercase();
-    let s = s
-        .trim_end_matches(['.', '!'])
-        .trim_end_matches(" пожалуйста")
-        .trim_end_matches(',')
-        .trim();
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let s = normalized.trim_end_matches(['.', '!', '?']).trim();
     let s = s
         .strip_prefix("пожалуйста, ")
+        .or_else(|| s.strip_prefix("пожалуйста "))
         .or_else(|| s.strip_prefix("please "))
         .unwrap_or(s);
+    let s = s
+        .strip_suffix(" пожалуйста")
+        .or_else(|| s.strip_suffix(" please"))
+        .unwrap_or(s)
+        .trim_end_matches(',');
+    // Recognize fixed phrases such as "volume up" before consuming a numeric prefix.
+    if let Some(tool) = TOOLS.iter().find(|tool| tool.matches(s)) {
+        return Some(tool.action.clone());
+    }
     for prefix in [
         "громкость ",
         "поставь громкость ",
@@ -124,69 +216,45 @@ pub fn parse(text: &str) -> Option<Action> {
         "volume ",
         "set volume ",
     ] {
-        if let Some(n) = s.strip_prefix(prefix) {
-            return number(n.trim_start_matches("на ").trim_start_matches("to "))
+        if let Some(v) = s.strip_prefix(prefix) {
+            return number(v.trim_start_matches("на ").trim_start_matches("to "))
                 .map(Action::Volume);
         }
     }
-    Some(match s {
-        "выключи звук" | "без звука" | "mute" => Action::Mute(true),
-        "включи звук" | "unmute" => Action::Mute(false),
-        "пауза" | "продолжи музыку" | "play pause" | "pause" => {
-            Action::Media(Media::Toggle)
-        }
-        "следующая песня" | "следующий трек" | "next track" => {
-            Action::Media(Media::Next)
-        }
-        "предыдущая песня" | "предыдущий трек" | "previous track" => {
-            Action::Media(Media::Previous)
-        }
-        "следующая вкладка" | "next tab" => Action::Tab(true),
-        "предыдущая вкладка" | "previous tab" => Action::Tab(false),
-        "прокрути вниз" | "scroll down" => Action::Scroll(-360),
-        "прокрути вверх" | "scroll up" => Action::Scroll(360),
-        _ => {
-            let target = s
-                .strip_prefix("открой ")
-                .or_else(|| s.strip_prefix("запусти "))
-                .or_else(|| s.strip_prefix("open "))?;
-            match target {
-                "youtube" | "ютуб" | "ютьюб" => Action::Site("https://www.youtube.com/"),
-                "google" | "гугл" => Action::Site("https://www.google.com/"),
-                "github" | "гитхаб" => Action::Site("https://github.com/"),
-                "стим" | "steam" => Action::App("Steam".into()),
-                "блокнот" | "notepad" => Action::App("Notepad".into()),
-                "калькулятор" | "calculator" => Action::App("Calculator".into()),
-                "телеграм" | "телеграмм" | "telegram" => {
-                    Action::App("Telegram".into())
-                }
-                "дискорд" | "discord" => Action::App("Discord".into()),
-                "фаерфокс" | "файрфокс" | "firefox" => {
-                    Action::App("Firefox".into())
-                }
-                "хром" | "chrome" => Action::App("Google Chrome".into()),
-                _ if !target.is_empty()
-                    && target.len() < 80
-                    && !target.contains(" и ")
-                    && !target.contains(" and ")
-                    && target
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || " -_".contains(c)) =>
-                {
-                    Action::App(target.into())
-                }
-                _ => return None,
-            }
-        }
-    })
+    let target = s
+        .strip_prefix("открой ")
+        .or_else(|| s.strip_prefix("запусти "))
+        .or_else(|| s.strip_prefix("open "))
+        .or_else(|| s.strip_prefix("launch "))?;
+    if target.is_empty()
+        || target.len() >= 80
+        || target.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "и" | "and" | "then" | "потом" | "затем" | "не" | "not" | "или" | "or"
+            )
+        })
+        || !target
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_".contains(c))
+    {
+        return None;
+    }
+    Some(Action::Shortcut(target.into()))
 }
 /// Resolve the whole utterance before executing anything. Context-dependent
 /// shortcuts are single commands only: a prior step might change their target.
 pub fn plan(text: &str) -> Option<Vec<Action>> {
     let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
         .to_lowercase()
+        .replace(" и затем ", " и ")
+        .replace(" и потом ", " и ")
         .replace(" and then ", " и ")
         .replace(" and ", " и ")
+        .replace(" then ", " и ")
         .replace(" затем ", " и ")
         .replace(" потом ", " и ");
     let actions = normalized
@@ -198,14 +266,105 @@ pub fn plan(text: &str) -> Option<Vec<Action>> {
     }
     Some(actions)
 }
+pub fn run(
+    actions: &[Action],
+    cancelled: impl Fn() -> bool,
+    mut execute: impl FnMut(&Action) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        (1..=4).contains(&actions.len())
+            && (actions.len() == 1 || !actions.iter().any(Action::needs_window)),
+        "Недопустимая цепочка"
+    );
+    let mut reports = Vec::new();
+    for (i, action) in actions.iter().enumerate() {
+        anyhow::ensure!(!cancelled(), "Отменено");
+        match execute(action) {
+            Ok(result) => reports.push(result),
+            Err(err) => {
+                reports.push(format!(
+                    "Шаг {} «{}» остановлен. {err}",
+                    i + 1,
+                    action.describe()
+                ));
+                anyhow::bail!("{}", reports.join(" · "));
+            }
+        }
+    }
+    Ok(reports.join(" · "))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn catalog_round_trips_both_languages() {
+        let mut seen = std::collections::HashSet::new();
+        for tool in TOOLS {
+            for phrase in [tool.ru, tool.en]
+                .into_iter()
+                .chain(tool.aliases.iter().copied())
+            {
+                assert!(seen.insert(phrase), "duplicate {phrase}");
+                assert_eq!(plan(phrase), Some(vec![tool.action.clone()]), "{phrase}");
+            }
+            assert!(!tool.action.describe().contains("Неизвестная"));
+            assert!(tool.contains(tool.ru));
+        }
+        assert_eq!(
+            parse("set volume to ninety-nine percent"),
+            Some(Action::Volume(99))
+        );
+        assert_eq!(parse("Открой YouTube."), parse("open youtube"));
+        assert_eq!(parse("громкость сто"), Some(Action::Volume(100)));
+        assert!(parse("set volume to twenty eleven").is_none());
+        assert!(plan("mute and then new tab").is_none());
+        assert!(plan("открой музыку и затем ничего не делай").is_none());
+        assert_eq!(
+            plan("Открой  Блокнот, и затем громкость 30.")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    #[test]
+    fn cancel_and_failure_stop_the_chain() {
+        let actions = plan("громкость 20 и тише и пауза").unwrap();
+        let count = std::cell::Cell::new(0);
+        let result = run(
+            &actions,
+            || count.get() > 0,
+            |a| {
+                count.set(count.get() + 1);
+                Ok(a.describe())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(count.get(), 1);
+        let mut seen = Vec::new();
+        let err = run(
+            &actions,
+            || false,
+            |a| {
+                seen.push(a.clone());
+                anyhow::ensure!(seen.len() < 2, "ошибка устройства");
+                Ok(a.describe())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(seen, actions[..2]);
+        assert!(err.to_string().contains("Шаг 2"));
+        assert!(run(
+            &[Action::ReadVolume, Action::Scroll(360)],
+            || false,
+            |_| panic!()
+        )
+        .is_err());
+    }
+    #[test]
     fn entire_plan_must_match() {
         assert_eq!(
             plan("Открой Стим и поставь громкость тридцать пять."),
-            Some(vec![Action::App("Steam".into()), Action::Volume(35)])
+            Some(vec![Action::App("Steam"), Action::Volume(35)])
         );
         assert!(plan("открой стим и не меняй громкость").is_none());
         assert!(plan("открой стим и следующая вкладка").is_none());
@@ -220,7 +379,7 @@ mod tests {
         assert_eq!(parse("set volume to 100%"), Some(Action::Volume(100)));
         assert_eq!(
             parse("Открой Стим, пожалуйста!"),
-            Some(Action::App("Steam".into()))
+            Some(Action::App("Steam"))
         );
         for s in [
             "не открывай Steam",

@@ -50,6 +50,8 @@ pub struct App {
     pub overlay: bool,
     pub hide_at: Option<Instant>,
     pub commands: bool,
+    pub command_filter: String,
+    pub pending_commands: Option<PendingCommands>,
     pub warning: String,
     pub message: String,
     bus: Bus,
@@ -62,9 +64,14 @@ pub struct App {
     capture_id: u64,
     stop: Arc<AtomicBool>,
     target: Option<Sender<String>>,
-    window: isize,
+    command_target: Option<desktop::CommandTarget>,
     timer: OperationTime,
     watching: bool,
+}
+pub struct PendingCommands {
+    actions: Vec<intent::Action>,
+    id: u64,
+    expires: Instant,
 }
 impl App {
     pub fn new(ctx: egui::Context, api: Api, runtime: Handle) -> Self {
@@ -115,6 +122,8 @@ impl App {
             overlay: false,
             hide_at: None,
             commands: false,
+            command_filter: String::new(),
+            pending_commands: None,
             warning,
             message: String::new(),
             bus,
@@ -127,7 +136,7 @@ impl App {
             capture_id: 0,
             stop: Default::default(),
             target: None,
-            window: 0,
+            command_target: None,
             timer: OperationTime::Idle,
             watching: false,
         }
@@ -136,6 +145,8 @@ impl App {
         self.gen.load(Ordering::Acquire)
     }
     fn invalidate(&mut self) {
+        self.pending_commands = None;
+        self.command_target = None;
         self.voice.stop_partial();
         self.timer = OperationTime::Idle;
         self.screen.reset_turn();
@@ -244,7 +255,9 @@ impl App {
         self.warning.clear();
         self.overlay = window != 0;
         self.mode = Some(mode);
-        self.window = window;
+        if mode == Mode::Assistant && self.allow {
+            self.command_target = desktop::CommandTarget::snapshot(window);
+        }
         if let Err(e) = self.cfg.check_speech() {
             self.finish(&e.to_string());
             return;
@@ -346,7 +359,6 @@ impl App {
         if self.mode == Some(Mode::Live) {
             self.invalidate();
             self.begin_timing();
-            self.window = desktop::foreground();
         }
         self.busy = true;
         self.output.clear();
@@ -390,7 +402,7 @@ impl App {
             return;
         }
         self.reset_input();
-        self.window = 0;
+
         self.begin_timing();
         self.mode = Some(Mode::Assistant);
         let q = std::mem::take(&mut self.input);
@@ -432,39 +444,28 @@ impl App {
         }
         if let Some(actions) = intent::plan(&self.transcript) {
             if !self.allow
-                || self.mode == Some(Mode::Live)
-                || (actions.iter().any(intent::Action::needs_window) && self.window == 0)
+                || self.mode != Some(Mode::Assistant)
+                || (actions.iter().any(intent::Action::needs_window)
+                    && self.command_target.is_none())
             {
                 bus.send(Event::Preview(id, actions));
-                return;
-            }
-            self.status = "Выполняю команду".into();
-            self.busy = true;
-            let window = self.window;
-            let gen = self.gen.clone();
-            thread::spawn(move || {
-                let result = desktop::Com::init().and_then(|_com| {
-                    let mut reports = vec![];
-                    for action in actions {
-                        anyhow::ensure!(gen.load(Ordering::Acquire) == id, "Отменено");
-                        match desktop::execute(&action, window) {
-                            Ok(result) => reports.push(result),
-                            Err(error) => {
-                                reports.push(format!(
-                                    "Шаг «{}» остановлен. {error}",
-                                    action.describe()
-                                ));
-                                anyhow::bail!("{}", reports.join(" · "));
-                            }
-                        }
-                    }
-                    Ok(reports.join(" · "))
+            } else if actions.len() > 1 || actions.iter().any(intent::Action::confirmation) {
+                self.output = actions
+                    .iter()
+                    .map(intent::Action::describe)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.finish("Проверьте действия · подтверждение доступно 30 секунд");
+                self.overlay = false;
+                self.pending_commands = Some(PendingCommands {
+                    actions,
+                    id,
+                    expires: Instant::now() + Duration::from_secs(30),
                 });
-                bus.send(match result {
-                    Ok(msg) => Event::Result(id, msg),
-                    Err(e) => Event::Error(id, e.to_string()),
-                })
-            });
+                bus.send(Event::Show);
+            } else {
+                self.run_commands(actions);
+            }
             return;
         }
         if self.cfg.chat == Chat::Off {
@@ -490,6 +491,45 @@ impl App {
                 Err(e) => Event::Error(id, e.to_string()),
             })
         }));
+    }
+    pub fn confirm_commands(&mut self) {
+        let Some(pending) = self.pending_commands.take() else {
+            return;
+        };
+        if self.id() != pending.id
+            || !self.allow
+            || self.mode != Some(Mode::Assistant)
+            || self.screen.connected
+            || self.busy
+            || self.recording
+            || Instant::now() >= pending.expires
+        {
+            self.finish("Подтверждение недействительно · повторите запрос");
+            return;
+        }
+        self.begin_timing();
+        self.run_commands(pending.actions);
+    }
+    fn run_commands(&mut self, actions: Vec<intent::Action>) {
+        self.status = "Выполняю команду".into();
+        self.busy = true;
+        let target = self.command_target.take();
+        let gen = self.gen.clone();
+        let bus = self.bus.clone();
+        let id = self.id();
+        thread::spawn(move || {
+            let result = desktop::Com::init().and_then(|_com| {
+                intent::run(
+                    &actions,
+                    || gen.load(Ordering::Acquire) != id,
+                    |action| desktop::execute(action, target),
+                )
+            });
+            bus.send(match result {
+                Ok(report) => Event::Result(id, report),
+                Err(err) => Event::Error(id, err.to_string()),
+            });
+        });
     }
     fn answer(&mut self, text: String) {
         self.output = text.clone();
@@ -676,7 +716,19 @@ impl App {
                 ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
             }
         }
-        let watch = self.recording || self.busy || self.overlay || self.screen.connected;
+        if let Some(p) = &self.pending_commands {
+            if Instant::now() >= p.expires || !self.allow || self.screen.connected {
+                self.pending_commands = None;
+                self.status = "Подтверждение отменено".into();
+            } else {
+                ctx.request_repaint_after(p.expires.saturating_duration_since(Instant::now()));
+            }
+        }
+        let watch = self.recording
+            || self.busy
+            || self.overlay
+            || self.screen.connected
+            || self.pending_commands.is_some();
         if watch != self.watching {
             if let Some(h) = &self.hotkeys {
                 h.watch(watch);

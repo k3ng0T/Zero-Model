@@ -1,4 +1,4 @@
-use crate::intent::{Action, Media};
+use crate::intent::{Action, Browser, Folder, Media};
 use anyhow::{bail, ensure, Context, Result};
 use std::{path::PathBuf, ptr::null, thread, time::Duration};
 use windows::{
@@ -373,29 +373,97 @@ fn link(name: &str) -> Result<String> {
     );
     Ok(dir.to_string_lossy().into_owned())
 }
-pub fn execute(action: &Action, hwnd: isize) -> Result<String> {
+#[derive(Clone, Copy)]
+pub struct CommandTarget {
+    hwnd: isize,
+    owner: (u32, u64),
+}
+impl CommandTarget {
+    pub fn snapshot(hwnd: isize) -> Option<Self> {
+        if hwnd == 0 || foreground() != hwnd {
+            return None;
+        }
+        let owner = crate::capture::identity(HWND(hwnd as _)).ok()?;
+        Some(Self { hwnd, owner })
+    }
+    fn check(self) -> Result<isize> {
+        ensure!(
+            foreground() == self.hwnd
+                && crate::capture::identity(HWND(self.hwnd as _))? == self.owner,
+            "Исходное окно или его владелец изменились. Повторите команду."
+        );
+        Ok(self.hwnd)
+    }
+}
+
+fn browser_keys(browser: Browser) -> &'static [VIRTUAL_KEY] {
+    match browser {
+        Browser::Next => &[VK_CONTROL, VK_TAB],
+        Browser::Previous => &[VK_CONTROL, VK_SHIFT, VK_TAB],
+        Browser::New => &[VK_CONTROL, VK_T],
+        Browser::First => &[VK_CONTROL, VK_1],
+        Browser::Last => &[VK_CONTROL, VK_9],
+        Browser::Address => &[VK_CONTROL, VK_L],
+        Browser::Find => &[VK_CONTROL, VK_F],
+        Browser::ZoomIn => &[VK_CONTROL, VK_ADD],
+        Browser::ZoomOut => &[VK_CONTROL, VK_SUBTRACT],
+        Browser::ResetZoom => &[VK_CONTROL, VK_0],
+    }
+}
+
+fn known_folder(folder: Folder) -> Result<String> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures,
+        SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    let id = match folder {
+        Folder::Downloads => FOLDERID_Downloads,
+        Folder::Documents => FOLDERID_Documents,
+        Folder::Pictures => FOLDERID_Pictures,
+        Folder::Desktop => FOLDERID_Desktop,
+    };
+    unsafe {
+        let raw = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None)?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        let path = path?;
+        ensure!(std::path::Path::new(&path).is_dir(), "Папка недоступна");
+        Ok(path)
+    }
+}
+fn adjust_level(current: u8, delta: i8) -> u8 {
+    current.saturating_add_signed(delta).min(100)
+}
+pub fn execute(action: &Action, target: Option<CommandTarget>) -> Result<String> {
+    let original = || {
+        target
+            .context("Нужен голосовой вызов из исходного окна")?
+            .check()
+    };
     match action {
-        Action::App(name) => match name.as_str() {
-            "Notepad" | "Calculator" => {
-                let exe = if name == "Notepad" {
-                    "notepad.exe"
-                } else {
-                    "calc.exe"
-                };
-                let path = PathBuf::from(std::env::var_os("SystemRoot").context("Нет SystemRoot")?)
-                    .join("System32")
-                    .join(exe);
-                launch(&path.to_string_lossy())?
-            }
-            _ => launch(&link(name)?)?,
-        },
+        Action::App(name) => {
+            let root = PathBuf::from(std::env::var_os("SystemRoot").context("Нет SystemRoot")?);
+            let path = match *name {
+                "Notepad" => root.join("System32/notepad.exe"),
+                "Calculator" => root.join("System32/calc.exe"),
+                "Paint" => root.join("System32/mspaint.exe"),
+                "Explorer" => root.join("explorer.exe"),
+                _ => PathBuf::from(link(name)?),
+            };
+            launch(&path.to_string_lossy())?
+        }
+        Action::Shortcut(name) => launch(&link(name)?)?,
+        Action::Settings(page) => launch(&format!("ms-settings:{page}"))?,
+        Action::Folder(folder) => launch(&known_folder(*folder)?)?,
         Action::Site(url) => launch(url)?,
         Action::Media(key) => shortcut(&[match key {
             Media::Next => VK_MEDIA_NEXT_TRACK,
             Media::Previous => VK_MEDIA_PREV_TRACK,
             Media::Toggle => VK_MEDIA_PLAY_PAUSE,
+            Media::Stop => VK_MEDIA_STOP,
         }])?,
-        Action::Tab(next) => {
+        Action::Browser(command) => {
+            let hwnd = original()?;
             ensure!(
                 hwnd != 0
                     && matches!(
@@ -405,13 +473,11 @@ pub fn execute(action: &Action, hwnd: isize) -> Result<String> {
                     && foreground() == hwnd,
                 "Нужен исходный браузер"
             );
-            if *next {
-                shortcut(&[VK_CONTROL, VK_TAB])?
-            } else {
-                shortcut(&[VK_CONTROL, VK_SHIFT, VK_TAB])?
-            }
+            original()?;
+            shortcut(browser_keys(*command))?
         }
         Action::Scroll(delta) => unsafe {
+            let hwnd = original()?;
             let mut pt = POINT::default();
             GetCursorPos(&mut pt)?;
             ensure!(
@@ -432,29 +498,44 @@ pub fn execute(action: &Action, hwnd: isize) -> Result<String> {
                 },
             }])?
         },
-        Action::Volume(_) | Action::Mute(_) => unsafe {
+        Action::Volume(_) | Action::Adjust(_) | Action::ReadVolume | Action::Mute(_) => unsafe {
             let dev: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
             let volume: IAudioEndpointVolume = dev
                 .GetDefaultAudioEndpoint(eRender, eMultimedia)?
                 .Activate(CLSCTX_ALL, None)?;
-            if let Action::Volume(v) = action {
-                ensure!(*v <= 100, "Укажите громкость 0–100");
-                volume.SetMasterVolumeLevelScalar(*v as f32 / 100., null())?;
-                return Ok(format!(
-                    "Громкость {:.0}%",
-                    volume.GetMasterVolumeLevelScalar()? * 100.
-                ));
-            }
-            if let Action::Mute(mute) = action {
+            let read = || -> Result<u8> {
+                Ok((volume.GetMasterVolumeLevelScalar()? * 100.).round() as u8)
+            };
+            let goal = match action {
+                Action::Volume(v) => Some(*v),
+                Action::Adjust(delta) => Some(adjust_level(read()?, *delta)),
+                _ => None,
+            };
+            if let Some(v) = goal {
+                ensure!(v <= 100, "Укажите громкость 0–100");
+                volume.SetMasterVolumeLevelScalar(v as f32 / 100., null())?;
+            } else if let Action::Mute(mute) = action {
                 volume.SetMute(*mute, null())?;
-                return Ok(if volume.GetMute()?.as_bool() {
-                    "Звук выключен"
-                } else {
-                    "Звук включён"
-                }
-                .into());
             }
+            let actual = read()?;
+            let muted = volume.GetMute()?.as_bool();
+            ensure!(
+                goal.is_none_or(|g| g.abs_diff(actual) <= 1),
+                "Windows сообщает другую громкость · {actual}%"
+            );
+            ensure!(
+                !matches!(action,Action::Mute(m) if *m!=muted),
+                "Windows не подтвердила состояние звука"
+            );
+            return Ok(format!(
+                "Громкость {actual}% · {}",
+                if muted {
+                    "звук выключен"
+                } else {
+                    "звук включён"
+                }
+            ));
         },
     }
     Ok(format!("Запрос передан Windows · {}", action.describe()))
@@ -506,6 +587,23 @@ pub fn speak(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn command_shortcuts_and_volume_are_bounded() {
+        assert_eq!(adjust_level(99, 5), 100);
+        assert_eq!(adjust_level(3, -5), 0);
+        assert_eq!(adjust_level(45, 5), 50);
+        for tool in crate::intent::TOOLS {
+            if let Action::Browser(key) = tool.action {
+                let keys = browser_keys(key);
+                assert!(
+                    keys[0] == VK_CONTROL && !keys.contains(&VK_RETURN) && !keys.contains(&VK_W)
+                );
+            }
+            if tool.action.needs_window() {
+                assert!(execute(&tool.action, None).is_err());
+            }
+        }
+    }
     #[test]
     fn native_edit_keeps_long_unicode_paragraphs() {
         // Hidden test-owned EDIT, never focus a user's window or emit real keyboard events.

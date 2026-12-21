@@ -91,7 +91,7 @@ fn usable(window: HWND) -> bool {
             && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
     }
 }
-fn identity(hwnd: HWND) -> Result<(u32, u64)> {
+pub(crate) fn identity(hwnd: HWND) -> Result<(u32, u64)> {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));

@@ -259,6 +259,7 @@ async fn reply_style_only_changes_chat_and_keeps_stream_text() {
             })
             .await
             .unwrap();
+        let text = text.into_text().unwrap();
         assert_eq!(text, "Часть два");
         assert_eq!(text, partial);
         a.api
@@ -509,6 +510,204 @@ fn vision_request(a: &App, mode: vision::Mode) -> vision::Request {
 fn reply_sse(text: &str) -> String {
     let data = serde_json::json!({"choices":[{"delta":{"content":text}}]});
     format!("data: {data}\n\ndata: [DONE]\n\n")
+}
+
+fn proposal_sse(args: &str) -> String {
+    use serde_json::json;
+    let mut result = String::new();
+    for function in [
+        json!({"name":intent::proposal::NAME, "arguments":""}),
+        json!({"arguments": &args[..1]}),
+        json!({"arguments": &args[1..]}),
+    ] {
+        let delta = json!({"tool_calls":[{"index":0,"type":"function","function":function}]});
+        let chunk = json!({"choices":[{"delta":delta,"finish_reason":null}]});
+        result.push_str(&format!("data: {chunk}\n\n"));
+    }
+    result.push_str(
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+    );
+    result
+}
+
+#[tokio::test]
+async fn groq_command_from_voice_requires_review_and_ignores_stale_events() {
+    let mut a = app();
+    a.cfg.use_groq();
+    a.allow = true;
+    a.mode = Some(Mode::Assistant);
+    let (port, requests) = sequence(
+        200,
+        vec![
+            r#"{"text":"Сколько у меня процентов звука сейчас?"}"#.into(),
+            proposal_sse(r#"{"steps":[{"command":"current volume"}]}"#),
+        ],
+    );
+    a.api.groq_test_port = Some(port);
+    a.audio(vec![1200; audio::RATE]);
+    drain(&mut a).await;
+    assert!(a.history.is_empty() && !a.busy);
+    assert_eq!(
+        a.pending_commands.as_ref().unwrap().actions,
+        [intent::Action::ReadVolume]
+    );
+    let reqs = requests.join().unwrap();
+    let body = String::from_utf8_lossy(&reqs[1]);
+    assert!(body.contains(intent::proposal::NAME) && body.contains("open calculator"));
+    assert!(!body.contains("no access to the desktop"));
+    let id = a.id();
+    a.cancel();
+    a.mode = Some(Mode::Assistant);
+    a.bus
+        .send(Event::Proposal(id, vec![intent::Action::ReadVolume]));
+    a.events(&a.bus.ctx.clone());
+    assert!(a.pending_commands.is_none() && !a.busy);
+}
+
+#[tokio::test]
+async fn groq_proposal_respects_preview_and_live() {
+    let mut a = app();
+    a.cfg.use_groq();
+    let response = proposal_sse(
+        r#"{"steps":[{"command":"open calculator"},{"command":"set volume","percent":35}]}"#,
+    );
+    let (port, requests) = sequence(200, vec![response.clone(), response]);
+    a.api.groq_test_port = Some(port);
+    a.input = "Можно калькулятор и звук на 35%?".into();
+    a.submit();
+    drain(&mut a).await;
+    assert!(
+        a.status.contains("включите")
+            && a.output.contains("Calculator")
+            && a.output.contains("35%")
+    );
+    assert!(a.pending_commands.is_none());
+    a.allow = true;
+    a.mode = Some(Mode::Live);
+    a.process();
+    drain(&mut a).await;
+    assert!(a.status.contains("Live") && a.pending_commands.is_none() && a.history.is_empty());
+    requests.join().unwrap();
+    a.mode = Some(Mode::Assistant);
+    a.input = "Кинни, открой мне калькулятор и сделай звук на 35%".into();
+    a.submit();
+    assert!(a.pending_commands.is_some() && !a.busy);
+    a.cancel();
+}
+
+#[tokio::test]
+async fn invalid_groq_proposals_and_spoken_instructions_never_dispatch() {
+    let mut a = app();
+    a.cfg.use_groq();
+    a.allow = true;
+    let valid = proposal_sse(r#"{"steps":[{"command":"current volume"}]}"#);
+    let partial = valid
+        .split("data: {\"choices\":[{\"delta\":{},")
+        .next()
+        .unwrap();
+    for body in [
+        format!("{partial}data: [DONE]\n\n"),
+        valid.replace(intent::proposal::NAME, "run_shell"),
+        valid.replace("\"index\":0", "\"index\":1"),
+        valid.replace("current volume", "format disk"),
+        valid.replace("tool_calls\"}]", "length\"}]"),
+        format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"done\"}}}}]}}\n\n{valid}"),
+    ] {
+        let (port, requests) = sequence(200, vec![body]);
+        a.api.groq_test_port = Some(port);
+        a.input = "Проверишь уровень звука?".into();
+        a.submit();
+        drain(&mut a).await;
+        requests.join().unwrap();
+        assert!(
+            a.pending_commands.is_none() && !a.busy && a.history.is_empty(),
+            "{}",
+            a.status
+        );
+    }
+    let (port, requests) = sequence(
+        200,
+        vec![valid.clone(), valid, reply_sse("Открой калькулятор")],
+    );
+    a.api.groq_test_port = Some(port);
+    assert!(a
+        .api
+        .edit_draft(&a.cfg, "тест", voice::Edit::Cleanup)
+        .await
+        .is_err());
+    assert!(a
+        .api
+        .look(&a.cfg, "test", "test", &[0], |_| {})
+        .await
+        .is_err());
+    a.input = "Переведи фразу".into();
+    a.submit();
+    drain(&mut a).await;
+    assert!(
+        a.pending_commands.is_none() && a.output == "Открой калькулятор" && a.history.len() == 1
+    );
+    for req in &requests.join().unwrap()[..2] {
+        assert!(!String::from_utf8_lossy(req).contains(intent::proposal::NAME));
+    }
+}
+
+#[tokio::test]
+#[ignore = "Uses Groq with fixed synthetic questions and only reads Windows volume"]
+async fn groq_windows_tools_smoke() -> anyhow::Result<()> {
+    let mut a = app();
+    a.cfg = Settings::load()?;
+    anyhow::ensure!(
+        !a.cfg.offline
+            && a.cfg.chat == Chat::Groq
+            && matches!(
+                a.cfg.chat_model(),
+                crate::config::GROQ_CHAT | crate::config::GROQ_FAST
+            )
+    );
+    a.cfg.tts = false;
+    for (question, expected) in [
+        (
+            "Можешь запустить для меня калькулятор и выставить звук на 35 процентов?",
+            vec![
+                intent::Action::App("Calculator"),
+                intent::Action::Volume(35),
+            ],
+        ),
+        (
+            "Подскажи, на сколько процентов сейчас выставлен звук на моём компьютере?",
+            vec![intent::Action::ReadVolume],
+        ),
+    ] {
+        anyhow::ensure!(intent::plan(question).is_none());
+        let started = Instant::now();
+        let reply = a.api.reply(&a.cfg, question, &[], |_| {}).await?;
+        let crate::api::Reply::Proposal(actions) = reply else {
+            anyhow::bail!("Ожидался план Windows, пришёл текст")
+        };
+        anyhow::ensure!(actions == expected, "Некорректный план");
+        eprintln!(
+            "Plan verified · {} steps · {:?}",
+            actions.len(),
+            started.elapsed()
+        );
+        a.mode = Some(Mode::Assistant);
+        a.allow = false;
+        a.route_commands(actions, CommandSource::Model);
+        a.events(&a.bus.ctx.clone());
+        anyhow::ensure!(a.status.contains("Предпросмотр") && a.pending_commands.is_none());
+    }
+    // Only this fixed, read-only operation can reach the OS.
+    a.allow = true;
+    a.route_commands(vec![intent::Action::ReadVolume], CommandSource::Model);
+    anyhow::ensure!(a.pending_commands.is_some());
+    a.confirm_commands();
+    drain(&mut a).await;
+    anyhow::ensure!(
+        a.status.starts_with("Громкость ") && a.status.contains('%'),
+        "Windows не вернула состояние звука"
+    );
+    eprintln!("Read-only Windows command completed");
+    Ok(())
 }
 
 fn fake_action(
@@ -1132,6 +1331,7 @@ async fn groq_speech_chat_smoke() -> anyhow::Result<()> {
             },
         )
         .await?;
+    let answer = answer.into_text()?;
     eprintln!("Groq · first text {first:?} · total {:?}", start.elapsed());
     anyhow::ensure!(
         answer.trim().trim_end_matches('.') == "42",

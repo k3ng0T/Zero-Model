@@ -239,7 +239,16 @@ pub const TOOLS: &[Tool] = &[
         en: "current volume",
         tip_ru: "Показать уровень звука и состояние отключения",
         tip_en: "Show current level and mute state",
-        aliases: &["уровень громкости", "show volume", "what is the volume"],
+        aliases: &[
+            "уровень громкости",
+            "show volume",
+            "what is the volume",
+            "какая сейчас громкость",
+            "какая у меня громкость",
+            "покажи громкость",
+            "скажи громкость",
+            "проверь громкость",
+        ],
     },
     Tool {
         action: Action::Adjust(5),

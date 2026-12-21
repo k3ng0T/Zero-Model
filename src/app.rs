@@ -76,6 +76,18 @@ pub struct PendingCommands {
     id: u64,
     expires: Instant,
 }
+enum CommandSource {
+    Local,
+    Model,
+    Approved(Vec<crate::programs::Choice>),
+}
+impl CommandSource {
+    fn needs_review(&self, actions: &[intent::Action]) -> bool {
+        matches!(self, Self::Model)
+            || actions.len() > 1
+            || actions.iter().any(intent::Action::confirmation)
+    }
+}
 impl App {
     pub fn new(ctx: egui::Context, api: Api, runtime: Handle) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -464,19 +476,7 @@ impl App {
             return;
         }
         if let Some(actions) = intent::plan(&self.transcript) {
-            if !self.allow
-                || self.mode != Some(Mode::Assistant)
-                || (actions.iter().any(intent::Action::needs_window)
-                    && self.command_target.is_none())
-            {
-                bus.send(Event::Preview(id, actions));
-            } else if !actions.iter().any(|a| a.app_query().is_some())
-                && (actions.len() > 1 || actions.iter().any(intent::Action::confirmation))
-            {
-                self.review_commands(actions, Vec::new());
-            } else {
-                self.run_commands(actions, None);
-            }
+            self.route_commands(actions, CommandSource::Local);
             return;
         }
         if self.cfg.chat == Chat::Off {
@@ -498,10 +498,39 @@ impl App {
                 })
                 .await;
             bus.send(match r {
-                Ok(text) => Event::Answer(id, text),
+                Ok(crate::api::Reply::Text(text)) => Event::Answer(id, text),
+                Ok(crate::api::Reply::Proposal(actions)) => Event::Proposal(id, actions),
                 Err(e) => Event::Error(id, e.to_string()),
             })
         }));
+    }
+    fn route_commands(&mut self, actions: Vec<intent::Action>, source: CommandSource) {
+        let window_action = actions.iter().any(intent::Action::needs_window);
+        let preview = if self.mode != Some(Mode::Assistant) {
+            Some("Предпросмотр · в Live команды не выполняются. Используйте «Ассистент».".into())
+        } else if window_action
+            && (self.command_target.is_none() || matches!(source, CommandSource::Model))
+        {
+            // Bringing the approval window to the foreground would invalidate this target.
+            Some(format!("Предпросмотр · произнесите точную команду из каталога через Ctrl + Shift + {} в исходном окне с разрешёнными командами.", self.cfg.assistant_key))
+        } else if !self.allow {
+            Some("Предпросмотр · включите «Выполнять локальные команды Windows в этом сеансе» и повторите запрос.".into())
+        } else {
+            None
+        };
+        if let Some(reason) = preview {
+            self.bus.send(Event::Preview(self.id(), actions, reason));
+            return;
+        }
+        // The worker must resolve app identities and the exact new volume
+        // before review. It enforces the same model approval rule.
+        let needs_lookup = actions.iter().any(|a| a.app_query().is_some())
+            || matches!(actions.as_slice(), [intent::Action::Adjust(1..)]);
+        if !needs_lookup && source.needs_review(&actions) {
+            self.review_commands(actions, Vec::new());
+        } else {
+            self.run_commands(actions, source);
+        }
     }
     fn review_commands(
         &mut self,
@@ -540,13 +569,12 @@ impl App {
             return;
         }
         self.begin_timing();
-        self.run_commands(pending.actions, Some(pending.applications));
+        self.run_commands(
+            pending.actions,
+            CommandSource::Approved(pending.applications),
+        );
     }
-    fn run_commands(
-        &mut self,
-        mut actions: Vec<intent::Action>,
-        approved: Option<Vec<crate::programs::Choice>>,
-    ) {
+    fn run_commands(&mut self, mut actions: Vec<intent::Action>, source: CommandSource) {
         let has_programs = actions.iter().any(|a| a.app_query().is_some());
         self.status = if has_programs {
             "Ищу приложения в Windows"
@@ -568,13 +596,12 @@ impl App {
                 } else {
                     Default::default()
                 };
-                let choices = if let Some(approved) = approved {
+                let choices = if let CommandSource::Approved(approved) = source {
                     approved
                 } else {
                     desktop::resolve_increase(&mut actions, desktop::current_volume)?;
                     let choices = catalog.resolve(&actions)?;
-                    if actions.len() > 1
-                        || actions.iter().any(intent::Action::confirmation)
+                    if source.needs_review(&actions)
                         || choices.iter().any(crate::programs::Choice::needs_review)
                     {
                         return Ok(Event::ReviewCommands(id, actions, choices));
@@ -752,13 +779,20 @@ impl App {
                 {
                     self.review_commands(actions, choices);
                 }
-                Event::Preview(id, a) if self.id() == id => {
-                    self.output = a
+                Event::Proposal(id, actions)
+                    if self.id() == id
+                        && !self.screen.connected
+                        && matches!(self.mode, Some(Mode::Assistant | Mode::Live)) =>
+                {
+                    self.route_commands(actions, CommandSource::Model);
+                }
+                Event::Preview(id, actions, reason) if self.id() == id => {
+                    self.output = actions
                         .iter()
                         .map(intent::Action::describe)
                         .collect::<Vec<_>>()
                         .join("\n");
-                    self.finish("Предпросмотр · действие не выполнялось");
+                    self.finish(&reason);
                 }
                 Event::Result(id, t) if self.id() == id => {
                     if self.config_open {

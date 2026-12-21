@@ -1,4 +1,5 @@
 mod catalog;
+pub mod proposal;
 pub use catalog::TOOLS;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,6 +204,16 @@ pub fn parse(text: &str) -> Option<Action> {
         .join(" ")
         .to_lowercase();
     let s = normalized.trim_end_matches(['.', '!', '?']).trim();
+    let s = crate::voice::wake_prefix(s).unwrap_or_else(|| {
+        ["кинни", "кини", "kinny", "kinney"]
+            .iter()
+            .find_map(|name| {
+                let rest = s.strip_prefix(name)?;
+                rest.starts_with([',', ' ', ':', '!', '.'])
+                    .then(|| rest.trim_start_matches([',', ' ', ':', '!', '.']))
+            })
+            .unwrap_or(s)
+    });
     let s = s
         .strip_prefix("пожалуйста, ")
         .or_else(|| s.strip_prefix("пожалуйста "))
@@ -213,6 +224,22 @@ pub fn parse(text: &str) -> Option<Action> {
         .or_else(|| s.strip_suffix(" please"))
         .unwrap_or(s)
         .trim_end_matches(',');
+    // Keep the entire object. Never execute a recognized prefix of a longer request.
+    let rewritten;
+    let s = if let Some(target) = [
+        "открой мне ",
+        "запусти мне ",
+        "открой, пожалуйста, ",
+        "запусти, пожалуйста, ",
+    ]
+    .iter()
+    .find_map(|prefix| s.strip_prefix(prefix))
+    {
+        rewritten = format!("открой {target}");
+        &rewritten
+    } else {
+        s
+    };
     // Recognize fixed phrases such as "volume up" before consuming a numeric prefix.
     if let Some(tool) = TOOLS.iter().find(|tool| tool.matches(s)) {
         return Some(tool.action.clone());
@@ -221,12 +248,21 @@ pub fn parse(text: &str) -> Option<Action> {
         "громкость ",
         "поставь громкость ",
         "установи громкость ",
+        "сделай громкость ",
+        "выстави громкость ",
+        "поставь звук ",
+        "установи звук ",
+        "сделай звук ",
         "volume ",
         "set volume ",
     ] {
         if let Some(v) = s.strip_prefix(prefix) {
-            return number(v.trim_start_matches("на ").trim_start_matches("to "))
-                .map(Action::Volume);
+            return number(
+                v.strip_prefix("на ")
+                    .or_else(|| v.strip_prefix("to "))
+                    .unwrap_or(v),
+            )
+            .map(Action::Volume);
         }
     }
     let target = s
@@ -272,21 +308,18 @@ pub fn plan(text: &str) -> Option<Vec<Action>> {
         .split(" и ")
         .map(|part| parse(part.trim().trim_end_matches(',')))
         .collect::<Option<Vec<_>>>()?;
-    if actions.len() > 4 || (actions.len() > 1 && actions.iter().any(Action::needs_window)) {
-        return None;
-    }
-    Some(actions)
+    valid_chain(&actions).then_some(actions)
+}
+fn valid_chain(actions: &[Action]) -> bool {
+    (1..=4).contains(&actions.len())
+        && (actions.len() == 1 || !actions.iter().any(Action::needs_window))
 }
 pub fn run(
     actions: &[Action],
     cancelled: impl Fn() -> bool,
     mut execute: impl FnMut(&Action) -> anyhow::Result<String>,
 ) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        (1..=4).contains(&actions.len())
-            && (actions.len() == 1 || !actions.iter().any(Action::needs_window)),
-        "Недопустимая цепочка"
-    );
+    anyhow::ensure!(valid_chain(actions), "Недопустимая цепочка");
     let mut reports = Vec::new();
     for (i, action) in actions.iter().enumerate() {
         anyhow::ensure!(!cancelled(), "Отменено");
@@ -371,6 +404,30 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn addressed_voice_commands_keep_the_whole_request() {
+        assert_eq!(
+            plan("Кинни, открой мне калькулятор и сделай громкость на 35%."),
+            Some(vec![Action::App("Calculator"), Action::Volume(35)])
+        );
+        assert_eq!(
+            plan("Окей, Кинни! Открой, пожалуйста, YouTube."),
+            Some(vec![Action::Site("https://www.youtube.com/")])
+        );
+        assert_eq!(
+            plan("Kinny, please open calculator."),
+            Some(vec![Action::App("Calculator")])
+        );
+        for text in [
+            "Кинни, не открывай калькулятор",
+            "Кинни, скажи как запустить Стим",
+            "Кинни, открой мне Steam и не меняй звук",
+            "Окей, Кинни, установи звук на 101%",
+        ] {
+            assert!(plan(text).is_none(), "{text}");
+        }
+    }
+
     #[test]
     fn entire_plan_must_match() {
         assert_eq!(

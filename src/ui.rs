@@ -344,7 +344,7 @@ impl App {
                 }
             });
             if !self.screen.connected {
-                if ui.checkbox(&mut self.allow,"Выполнять локальные команды Windows в этом сеансе").on_hover_text("Цепочки до 4 шагов, громкость от 80%, включение звука и свои ярлыки требуют подтверждения. В Live доступен только предпросмотр.").changed() {
+                if ui.checkbox(&mut self.allow,"Выполнять локальные команды Windows в этом сеансе").on_hover_text("Цепочки до 4 шагов, громкость от 80%, включение звука, программы вне каталога и личные ярлыки требуют подтверждения. В Live доступен только предпросмотр.").changed() {
                     self.cancel();
                 }
                 if self.cfg.chat == Chat::Off && self.transcript.is_empty() {
@@ -356,12 +356,30 @@ impl App {
             card(ui, |ui| {
                 title(ui, "ПОДТВЕРЖДЕНИЕ ДЕЙСТВИЙ");
                 ui.label(&self.output);
+                let mut ready = true;
+                if let Some(pending) = &mut self.pending_commands {
+                    for choice in &mut pending.applications {
+                        ui.label(format!("Программа для «{}»", choice.query));
+                        let mut selected = choice.selected;
+                        for (i, label) in choice.labels().enumerate() {
+                            ui.radio_value(&mut selected, Some(i), label);
+                        }
+                        choice.selected = selected;
+                        ready &= choice.ready();
+                    }
+                }
+                if !ready {
+                    ui.colored_label(WARN, "Выберите нужную программу или отмените запрос.");
+                }
                 hint(
                     ui,
                     "При ошибке следующие шаги остановятся. Уже выполненные действия сохранятся.",
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Подтвердить и выполнить").clicked() {
+                    if ui
+                        .add_enabled(ready, Button::new("Подтвердить и выполнить"))
+                        .clicked()
+                    {
                         self.confirm_commands();
                     }
                     if ui.button("Отменить · Esc").clicked() {
@@ -419,7 +437,7 @@ impl App {
                 });
                 hint(
                     ui,
-                    r"Для своих приложений положите ярлыки .lnk в %LOCALAPPDATA%\ZeroModel\apps. Произносите имя ярлыка без расширения.",
+                    r"Скажите «Открой» и название из меню «Пуск». Например, «Открой Стим» или «Открой Visual Studio Code». Если вариантов несколько, выберите программу. Для переносных приложений можно добавить .lnk в %LOCALAPPDATA%\ZeroModel\apps.",
                 );
             });
         }

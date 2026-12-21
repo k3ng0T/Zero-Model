@@ -36,7 +36,7 @@ pub enum Action {
     Mute(bool),
     Media(Media),
     App(&'static str),
-    Shortcut(String),
+    FindApp(String),
     Folder(Folder),
     Settings(&'static str),
     Site(&'static str),
@@ -48,7 +48,7 @@ impl Action {
     pub fn describe(&self) -> String {
         match self {
             Self::Volume(v) => format!("Громкость {v}%"),
-            Self::Shortcut(name) => format!("Открыть ярлык {name}.lnk"),
+            Self::FindApp(name) => format!("Открыть приложение «{name}»"),
             Self::Site(url) => format!("Открыть {url}"),
             Self::App(name) => format!("Открыть {name}"),
             _ => TOOLS
@@ -67,7 +67,7 @@ impl Action {
             | Self::Media(_) => "Звук и музыка",
             Self::Browser(_) => "Браузер",
             Self::Scroll(_) => "Прокрутка",
-            Self::App(_) | Self::Shortcut(_) => "Программы",
+            Self::App(_) | Self::FindApp(_) => "Программы",
             Self::Folder(_) | Self::Settings(_) => "Папки и Windows",
             Self::Site(_) => "Сайты",
         }
@@ -75,10 +75,18 @@ impl Action {
     pub fn needs_window(&self) -> bool {
         matches!(self, Self::Browser(_) | Self::Scroll(_))
     }
+    pub fn app_query(&self) -> Option<&str> {
+        match self {
+            Self::App("Calculator" | "Notepad" | "Paint" | "Explorer") => None,
+            Self::App(name) => Some(name),
+            Self::FindApp(name) => Some(name),
+            _ => None,
+        }
+    }
     pub fn confirmation(&self) -> bool {
         matches!(
             self,
-            Self::Volume(80..=100) | Self::Mute(false) | Self::Shortcut(_)
+            Self::Volume(80..=100) | Self::Mute(false) | Self::FindApp(_)
         )
     }
 }
@@ -225,9 +233,12 @@ pub fn parse(text: &str) -> Option<Action> {
         .strip_prefix("открой ")
         .or_else(|| s.strip_prefix("запусти "))
         .or_else(|| s.strip_prefix("open "))
-        .or_else(|| s.strip_prefix("launch "))?;
+        .or_else(|| s.strip_prefix("launch "))
+        .or_else(|| s.strip_prefix("start "))?;
     if target.is_empty()
-        || target.len() >= 80
+        || target.chars().count() > 80
+        || !target.chars().any(char::is_alphanumeric)
+        || target.starts_with('-')
         || target.split_whitespace().any(|w| {
             matches!(
                 w,
@@ -236,11 +247,11 @@ pub fn parse(text: &str) -> Option<Action> {
         })
         || !target
             .chars()
-            .all(|c| c.is_alphanumeric() || " -_".contains(c))
+            .all(|c| c.is_alphanumeric() || " -_+".contains(c))
     {
         return None;
     }
-    Some(Action::Shortcut(target.into()))
+    Some(Action::FindApp(target.into()))
 }
 /// Resolve the whole utterance before executing anything. Context-dependent
 /// shortcuts are single commands only: a prior step might change their target.

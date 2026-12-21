@@ -9,6 +9,7 @@ mod desktop;
 #[cfg_attr(test, allow(dead_code))]
 mod hotkeys;
 mod intent;
+mod programs;
 mod ui;
 mod vision;
 mod voice;
@@ -48,6 +49,7 @@ enum Event {
     Answer(u64, String),
     Spoken(u64, String),
     Preview(u64, Vec<Action>),
+    Applications(u64, Vec<Action>, Vec<programs::Choice>),
     Result(u64, String),
     Error(u64, String),
     Models(u64, Vec<String>),

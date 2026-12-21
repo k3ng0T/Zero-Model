@@ -96,6 +96,10 @@ fn shortcut(keys: &[VIRTUAL_KEY]) -> Result<()> {
 }
 pub struct Com;
 impl Com {
+    pub fn shell() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+        Ok(Self)
+    }
     pub fn init() -> Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         Ok(Self)
@@ -337,7 +341,7 @@ fn safe_text(text: &str, allow_lines: bool) -> bool {
             (c.is_control() && !(allow_lines && c == '\n')) || matches!(c, '\u{2028}' | '\u{2029}')
         })
 }
-fn launch(target: &str) -> Result<()> {
+pub(crate) fn launch(target: &str) -> Result<()> {
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -353,25 +357,6 @@ fn launch(target: &str) -> Result<()> {
         "Windows не смогла открыть приложение или ссылку"
     );
     Ok(())
-}
-fn link(name: &str) -> Result<String> {
-    let mut dir =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Недоступна папка LocalAppData")?)
-            .join("ZeroModel/apps");
-    std::fs::create_dir_all(&dir)?;
-    ensure!(
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || " -_".contains(c)),
-        "Недопустимое имя программы"
-    );
-    dir.push(format!("{name}.lnk"));
-    ensure!(
-        dir.is_file(),
-        "Добавьте ярлык {name}.lnk в %LOCALAPPDATA%\\ZeroModel\\apps"
-    );
-    Ok(dir.to_string_lossy().into_owned())
 }
 #[derive(Clone, Copy)]
 pub struct CommandTarget {
@@ -448,11 +433,11 @@ pub fn execute(action: &Action, target: Option<CommandTarget>) -> Result<String>
                 "Calculator" => root.join("System32/calc.exe"),
                 "Paint" => root.join("System32/mspaint.exe"),
                 "Explorer" => root.join("explorer.exe"),
-                _ => PathBuf::from(link(name)?),
+                _ => bail!("Приложение должно пройти проверку каталога Windows"),
             };
             launch(&path.to_string_lossy())?
         }
-        Action::Shortcut(name) => launch(&link(name)?)?,
+        Action::FindApp(_) => bail!("Приложение не выбрано"),
         Action::Settings(page) => launch(&format!("ms-settings:{page}"))?,
         Action::Folder(folder) => launch(&known_folder(*folder)?)?,
         Action::Site(url) => launch(url)?,

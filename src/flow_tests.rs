@@ -341,12 +341,7 @@ async fn no_stale_events_after_cancel_or_barge_in() {
 async fn local_approval_expires_and_never_leaks_into_live() {
     let mut a = app();
     a.allow = true;
-    for phrase in [
-        "громкость 85",
-        "открой мой ярлык",
-        "включи звук",
-        "тише и пауза",
-    ] {
+    for phrase in ["громкость 85", "включи звук", "тише и пауза"] {
         a.input = phrase.into();
         a.submit();
         assert!(a.pending_commands.is_some() && !a.busy);
@@ -363,6 +358,47 @@ async fn local_approval_expires_and_never_leaks_into_live() {
     a.process();
     drain(&mut a).await;
     assert!(a.pending_commands.is_none() && a.status.contains("Предпросмотр"));
+    assert!(a.history.is_empty());
+}
+#[tokio::test]
+async fn program_previews_and_cancelled_lookups_never_dispatch() {
+    let mut a = app();
+    a.input = "Открой Telegram".into();
+    a.submit();
+    drain(&mut a).await;
+    assert!(a.output.contains("Telegram") && a.status.contains("Предпросмотр"));
+    assert!(a.pending_commands.is_none() && a.history.is_empty());
+    a.allow = true;
+    let id = a.id();
+    let ctx = a.bus.ctx.clone();
+    a.cancel();
+    a.bus.send(Event::Applications(
+        id,
+        vec![intent::Action::App("Telegram")],
+        vec![],
+    ));
+    a.events(&ctx);
+    assert!(a.pending_commands.is_none() && !a.busy);
+    assert_eq!(a.status, "Остановлено");
+}
+#[tokio::test]
+async fn unresolved_program_cannot_be_confirmed() {
+    let mut a = app();
+    a.allow = true;
+    a.mode = Some(Mode::Assistant);
+    let ctx = a.bus.ctx.clone();
+    let choices = crate::programs::Catalog::example_choices();
+    a.bus.send(Event::Applications(
+        a.id(),
+        intent::plan("открой мой ярлык").unwrap(),
+        choices,
+    ));
+    a.events(&ctx);
+    let pending = a.pending_commands.as_ref().unwrap();
+    assert!(!pending.applications[0].ready());
+    assert_eq!(pending.applications[0].labels().count(), 2);
+    a.confirm_commands();
+    assert!(a.pending_commands.is_none() && !a.busy && a.status.contains("недействительно"));
     assert!(a.history.is_empty());
 }
 #[tokio::test]

@@ -71,6 +71,7 @@ pub struct App {
 }
 pub struct PendingCommands {
     actions: Vec<intent::Action>,
+    pub applications: Vec<crate::programs::Choice>,
     id: u64,
     expires: Instant,
 }
@@ -454,22 +455,12 @@ impl App {
                     && self.command_target.is_none())
             {
                 bus.send(Event::Preview(id, actions));
-            } else if actions.len() > 1 || actions.iter().any(intent::Action::confirmation) {
-                self.output = actions
-                    .iter()
-                    .map(intent::Action::describe)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.finish("Проверьте действия · подтверждение доступно 30 секунд");
-                self.overlay = false;
-                self.pending_commands = Some(PendingCommands {
-                    actions,
-                    id,
-                    expires: Instant::now() + Duration::from_secs(30),
-                });
-                bus.send(Event::Show);
+            } else if !actions.iter().any(|a| a.app_query().is_some())
+                && (actions.len() > 1 || actions.iter().any(intent::Action::confirmation))
+            {
+                self.review_commands(actions, Vec::new());
             } else {
-                self.run_commands(actions);
+                self.run_commands(actions, None);
             }
             return;
         }
@@ -497,6 +488,26 @@ impl App {
             })
         }));
     }
+    fn review_commands(
+        &mut self,
+        actions: Vec<intent::Action>,
+        applications: Vec<crate::programs::Choice>,
+    ) {
+        self.output = actions
+            .iter()
+            .map(intent::Action::describe)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.finish("Проверьте действия · подтверждение доступно 30 секунд");
+        self.overlay = false;
+        self.pending_commands = Some(PendingCommands {
+            actions,
+            applications,
+            id: self.id(),
+            expires: Instant::now() + Duration::from_secs(30),
+        });
+        self.bus.send(Event::Show);
+    }
     pub fn confirm_commands(&mut self) {
         let Some(pending) = self.pending_commands.take() else {
             return;
@@ -507,33 +518,66 @@ impl App {
             || self.screen.connected
             || self.busy
             || self.recording
+            || pending.applications.iter().any(|a| !a.ready())
             || Instant::now() >= pending.expires
         {
             self.finish("Подтверждение недействительно · повторите запрос");
             return;
         }
         self.begin_timing();
-        self.run_commands(pending.actions);
+        self.run_commands(pending.actions, Some(pending.applications));
     }
-    fn run_commands(&mut self, actions: Vec<intent::Action>) {
-        self.status = "Выполняю команду".into();
+    fn run_commands(
+        &mut self,
+        actions: Vec<intent::Action>,
+        approved: Option<Vec<crate::programs::Choice>>,
+    ) {
+        let has_programs = actions.iter().any(|a| a.app_query().is_some());
+        self.status = if has_programs {
+            "Ищу приложения в Windows"
+        } else {
+            "Выполняю команду"
+        }
+        .into();
         self.busy = true;
         let target = self.command_target.take();
         let gen = self.gen.clone();
         let bus = self.bus.clone();
         let id = self.id();
         thread::spawn(move || {
-            let result = desktop::Com::init().and_then(|_com| {
-                intent::run(
-                    &actions,
-                    || gen.load(Ordering::Acquire) != id,
-                    |action| desktop::execute(action, target),
-                )
-            });
-            bus.send(match result {
-                Ok(report) => Event::Result(id, report),
-                Err(err) => Event::Error(id, err.to_string()),
-            });
+            let cancelled = || gen.load(Ordering::Acquire) != id;
+            let result = (|| -> anyhow::Result<Event> {
+                let _com = desktop::Com::shell()?;
+                let catalog = if has_programs {
+                    crate::programs::Catalog::read(&cancelled)?
+                } else {
+                    Default::default()
+                };
+                let choices = if let Some(approved) = approved {
+                    approved
+                } else {
+                    let choices = catalog.resolve(&actions)?;
+                    if actions.len() > 1
+                        || actions.iter().any(intent::Action::confirmation)
+                        || choices.iter().any(crate::programs::Choice::needs_review)
+                    {
+                        return Ok(Event::Applications(id, actions, choices));
+                    }
+                    choices
+                };
+                catalog.validate(&actions, &choices)?;
+                let report = intent::run(&actions, cancelled, |action| {
+                    if let Some(query) = action.app_query() {
+                        catalog.launch(query, &choices, &cancelled)
+                    } else {
+                        desktop::execute(action, target)
+                    }
+                })?;
+                Ok(Event::Result(id, report))
+            })();
+            if !cancelled() {
+                bus.send(result.unwrap_or_else(|err| Event::Error(id, err.to_string())));
+            }
         });
     }
     pub fn stop_speaking(&mut self) {
@@ -684,6 +728,14 @@ impl App {
                     self.finish(&msg);
                 }
                 Event::Answer(id, t) if self.id() == id => self.answer(t),
+                Event::Applications(id, actions, choices)
+                    if self.id() == id
+                        && self.allow
+                        && self.mode == Some(Mode::Assistant)
+                        && !self.screen.connected =>
+                {
+                    self.review_commands(actions, choices);
+                }
                 Event::Preview(id, a) if self.id() == id => {
                     self.output = a
                         .iter()

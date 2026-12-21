@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn full_hd_frame_is_downscaled_in_memory() {
         let mut pixels = vec![0u8; 1920 * 1080 * 4];
-        for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (n, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (n % 1920, n / 1920);
             pixel.copy_from_slice(&[x as u8, (y / 8) as u8, ((x ^ y) / 4) as u8, 255]);
         }

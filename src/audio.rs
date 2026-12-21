@@ -176,8 +176,10 @@ fn level(samples: &[i16]) -> f32 {
 }
 pub fn voiced(samples: &[i16]) -> bool {
     samples
-        .chunks_exact(BLOCK)
-        .filter(|s| level(s) > -52.)
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .filter(|s| level(s.as_slice()) > -52.)
         .take(3)
         .count()
         == 3
@@ -377,7 +379,7 @@ pub fn record(
         }
         if live {
             let end = audio.len() / BLOCK * BLOCK;
-            for chunk in audio[..end].chunks_exact(BLOCK) {
+            for chunk in audio[..end].as_chunks::<BLOCK>().0 {
                 let waiting = vad.speech.is_empty();
                 if let Some(utterance) = vad.push(chunk) {
                     last_partial = 0;

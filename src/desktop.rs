@@ -419,7 +419,35 @@ fn known_folder(folder: Folder) -> Result<String> {
 fn adjust_level(current: u8, delta: i8) -> u8 {
     current.saturating_add_signed(delta).min(100)
 }
-pub fn execute(action: &Action, target: Option<CommandTarget>) -> Result<String> {
+fn volume_endpoint() -> Result<IAudioEndpointVolume> {
+    unsafe {
+        let dev: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
+        Ok(dev
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)?
+            .Activate(CLSCTX_ALL, None)?)
+    }
+}
+fn read_level(volume: &IAudioEndpointVolume) -> Result<u8> {
+    Ok((unsafe { volume.GetMasterVolumeLevelScalar()? } * 100.).round() as u8)
+}
+pub fn current_volume() -> Result<u8> {
+    read_level(&volume_endpoint()?)
+}
+
+// Resolve a single increase before the normal approval check. Chains already
+// require approval and each step must use the result of the previous step.
+pub fn resolve_increase(actions: &mut [Action], read: impl FnOnce() -> Result<u8>) -> Result<()> {
+    if let [Action::Adjust(delta @ 1..)] = actions {
+        actions[0] = Action::Volume(adjust_level(read()?, *delta));
+    }
+    Ok(())
+}
+pub fn execute(
+    action: &Action,
+    target: Option<CommandTarget>,
+    cancelled: impl Fn() -> bool,
+) -> Result<String> {
     let original = || {
         target
             .context("Нужен голосовой вызов из исходного окна")?
@@ -484,26 +512,20 @@ pub fn execute(action: &Action, target: Option<CommandTarget>) -> Result<String>
             }])?
         },
         Action::Volume(_) | Action::Adjust(_) | Action::ReadVolume | Action::Mute(_) => unsafe {
-            let dev: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-            let volume: IAudioEndpointVolume = dev
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)?
-                .Activate(CLSCTX_ALL, None)?;
-            let read = || -> Result<u8> {
-                Ok((volume.GetMasterVolumeLevelScalar()? * 100.).round() as u8)
-            };
+            let volume = volume_endpoint()?;
             let goal = match action {
                 Action::Volume(v) => Some(*v),
-                Action::Adjust(delta) => Some(adjust_level(read()?, *delta)),
+                Action::Adjust(delta) => Some(adjust_level(read_level(&volume)?, *delta)),
                 _ => None,
             };
+            ensure!(!cancelled(), "Отменено");
             if let Some(v) = goal {
                 ensure!(v <= 100, "Укажите громкость 0–100");
                 volume.SetMasterVolumeLevelScalar(v as f32 / 100., null())?;
             } else if let Action::Mute(mute) = action {
                 volume.SetMute(*mute, null())?;
             }
-            let actual = read()?;
+            let actual = read_level(&volume)?;
             let muted = volume.GetMute()?.as_bool();
             ensure!(
                 goal.is_none_or(|g| g.abs_diff(actual) <= 1),
@@ -585,7 +607,7 @@ mod tests {
                 );
             }
             if tool.action.needs_window() {
-                assert!(execute(&tool.action, None).is_err());
+                assert!(execute(&tool.action, None, || false).is_err());
             }
         }
     }

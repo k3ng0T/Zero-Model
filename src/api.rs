@@ -105,17 +105,15 @@ impl Api {
             .as_str()
             .context("Нет поля text в ответе распознавания")?
             .trim();
+        // Only discard a marker when it is the entire transcript.
+        let marker = text.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
         ensure!(
             !text.is_empty()
-                && !matches!(
-                    text.to_ascii_lowercase().as_str(),
-                    "[blank_audio]"
-                        | "[ silence ]"
-                        | "[silence]"
-                        | "[music]"
-                        | "(silence)"
-                        | "[тишина]"
-                ),
+                && !text.eq_ignore_ascii_case("(silence)")
+                && !marker.is_some_and(|s| matches!(
+                    s.trim().to_lowercase().as_str(),
+                    "blank_audio" | "silence" | "music" | "тишина"
+                )),
             NoSpeech
         );
         ensure!(
@@ -372,14 +370,20 @@ impl StreamText {
             let v: Value = serde_json::from_str(data)?;
             ensure!(v.get("error").is_none(), "Ошибка модели во время ответа");
             let choice = &v["choices"][0];
-            ensure!(
-                choice["finish_reason"] != "length",
-                "Ответ модели обрезан по лимиту. Сократите текст."
-            );
+            match &choice["finish_reason"] {
+                Value::Null => {}
+                Value::String(reason) if reason == "stop" => self.finished = true,
+                Value::String(reason) if reason == "length" => {
+                    bail!("Ответ модели обрезан по лимиту. Сократите текст.")
+                }
+                Value::String(reason) if reason == "content_filter" => {
+                    bail!("Ответ остановлен фильтром сервиса.")
+                }
+                _ => bail!("Модель не завершила ответ. Повторите запрос."),
+            }
             if let Some(part) = choice["delta"]["content"].as_str() {
                 text.push_str(part)
             }
-            self.finished |= choice["finish_reason"].is_string();
         }
         self.pending.drain(..start);
         Ok(text)
@@ -400,6 +404,14 @@ mod tests {
             assert!(p.done);
             assert_eq!(result, "Привет!");
         }
+    }
+    #[test]
+    fn normal_stop_completes_without_done_marker() {
+        let mut parser = StreamText::default();
+        let bytes =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Да\"},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(parser.feed(bytes.as_bytes()).unwrap(), "Да");
+        assert!(parser.finished && !parser.done);
     }
     #[test]
     fn malformed_stream_fails() {

@@ -174,6 +174,32 @@ async fn early_release_finishes_without_opening_the_microphone() {
 }
 
 #[tokio::test]
+async fn hotkey_without_foreground_window_still_releases() {
+    let mut a = app();
+    // An invalid local-only profile stops before opening the microphone.
+    a.cfg.speech = Speech::Groq;
+    let ctx = a.bus.ctx.clone();
+    a.bus.send(Event::Press(Mode::Dictate, 0));
+    a.events(&ctx);
+    assert!(!a.recording && a.target.is_none());
+    // Simulate an active stream, with no window available for insertion.
+    a.recording = true;
+    a.stop = Default::default();
+    a.bus.send(Event::Release);
+    a.events(&ctx);
+    assert!(a.stop.load(Ordering::Acquire) && !a.recording);
+    a.cancel();
+    a.recording = true;
+    a.mode = Some(Mode::Dictate);
+    a.bus.send(Event::Release);
+    a.events(&ctx);
+    assert!(
+        a.recording,
+        "a button recording must ignore hotkey releases"
+    );
+}
+
+#[tokio::test]
 async fn wav_dictation_stays_literal() {
     let mut a = app();
     let (port, request) = server(200, r#"{"text":"Открой Steam"}"#);
@@ -292,6 +318,8 @@ async fn interrupted_stream_has_no_history_or_actions() {
         "data: {bad json}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"Открой Steam\"}}]}\n\n",
         "data: {\"error\":{\"message\":\"failure\"}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Часть\"},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Часть\"},\"finish_reason\":\"content_filter\"}]}\n\n",
     ] {
         let mut a = app();
         let (port, req) = server(200, body);
@@ -361,6 +389,42 @@ async fn local_approval_expires_and_never_leaks_into_live() {
     assert!(a.history.is_empty());
 }
 #[tokio::test]
+async fn volume_up_reviews_the_exact_high_level_without_changing_audio() {
+    let mut a = app();
+    a.allow = true;
+    a.mode = Some(Mode::Assistant);
+    let ctx = a.bus.ctx.clone();
+    for (phrase, current, target, review) in [
+        ("громче", 74, 79, false),
+        ("volume up", 75, 80, true),
+        ("сделай громче", 99, 100, true),
+    ] {
+        let mut actions = intent::plan(phrase).unwrap();
+        desktop::resolve_increase(&mut actions, || Ok(current)).unwrap();
+        assert_eq!(actions, [intent::Action::Volume(target)]);
+        assert_eq!(actions.iter().any(intent::Action::confirmation), review);
+        if review {
+            a.bus.send(Event::ReviewCommands(a.id(), actions, vec![]));
+            a.events(&ctx);
+            assert_eq!(a.output, format!("Громкость {target}%"));
+            let pending = a.pending_commands.as_mut().unwrap();
+            assert_eq!(pending.actions, [intent::Action::Volume(target)]);
+            pending.expires = Instant::now();
+            a.confirm_commands();
+            assert!(a.pending_commands.is_none() && !a.busy);
+        }
+    }
+    for phrase in ["тише", "громкость 30 и громче", "volume up and volume up"] {
+        let mut actions = intent::plan(phrase).unwrap();
+        let original = actions.clone();
+        desktop::resolve_increase(&mut actions, || panic!("unexpected read")).unwrap();
+        assert_eq!(actions, original);
+    }
+    let mut actions = intent::plan("громче").unwrap();
+    assert!(desktop::resolve_increase(&mut actions, || anyhow::bail!("нет устройства")).is_err());
+}
+
+#[tokio::test]
 async fn program_previews_and_cancelled_lookups_never_dispatch() {
     let mut a = app();
     a.input = "Открой Telegram".into();
@@ -372,7 +436,7 @@ async fn program_previews_and_cancelled_lookups_never_dispatch() {
     let id = a.id();
     let ctx = a.bus.ctx.clone();
     a.cancel();
-    a.bus.send(Event::Applications(
+    a.bus.send(Event::ReviewCommands(
         id,
         vec![intent::Action::App("Telegram")],
         vec![],
@@ -388,7 +452,7 @@ async fn unresolved_program_cannot_be_confirmed() {
     a.mode = Some(Mode::Assistant);
     let ctx = a.bus.ctx.clone();
     let choices = crate::programs::Catalog::example_choices();
-    a.bus.send(Event::Applications(
+    a.bus.send(Event::ReviewCommands(
         a.id(),
         intent::plan("открой мой ярлык").unwrap(),
         choices,
@@ -803,6 +867,40 @@ async fn late_audio_and_expired_wake_do_not_start_new_requests() {
     a.bus.send(Event::Audio(cid, vec![3200; audio::RATE]));
     a.events(&ctx);
     assert!(a.voice.sample.is_none() && a.voice.worker.is_none() && !a.busy);
+}
+
+#[tokio::test]
+async fn russian_silence_is_never_inserted_or_sent_to_chat() {
+    let mut a = app();
+    let (port, requests) = sequence(
+        200,
+        vec![
+            r#"{"text":"[Тишина]"}"#.into(),
+            r#"{"text":"[ ТИШИНА ]"}"#.into(),
+            r#"{"text":"Слово [Тишина] в середине"}"#.into(),
+        ],
+    );
+    a.cfg.whisper_port = port;
+    a.mode = Some(Mode::Dictate);
+    let (tx, rx) = mpsc::channel();
+    a.target = Some(tx);
+    a.audio(vec![1200; audio::RATE]);
+    a.handle.take().unwrap().await.unwrap();
+    a.events(&a.bus.ctx.clone());
+    assert!(rx.try_recv().is_err(), "silence reached the target");
+    assert!(!a.busy && a.transcript.is_empty() && a.voice.retry.is_some());
+    a.cancel();
+    a.cfg.chat = Chat::Off;
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    a.audio(vec![1200; audio::RATE]);
+    drain(&mut a).await;
+    assert!(a.recording && a.transcript.is_empty() && a.status.contains("продолжаю слушать"));
+    assert_eq!(
+        a.api.transcribe(&a.cfg, &[900; audio::RATE]).await.unwrap(),
+        "Слово [Тишина] в середине"
+    );
+    requests.join().unwrap();
 }
 
 #[tokio::test]

@@ -250,7 +250,7 @@ impl App {
             });
         }));
     }
-    pub fn start(&mut self, mode: Mode, window: isize) {
+    pub fn start(&mut self, mode: Mode, hotkey_window: Option<isize>) {
         if mode == Mode::Dictate {
             self.cancel();
         } else {
@@ -259,7 +259,10 @@ impl App {
         self.transcript.clear();
         self.output.clear();
         self.warning.clear();
-        self.overlay = window != 0;
+        // A hotkey can arrive during a focus switch with no foreground HWND.
+        // Still track its release, but never insert into a replacement window.
+        self.overlay = hotkey_window.is_some();
+        let window = hotkey_window.unwrap_or_default();
         self.mode = Some(mode);
         if mode == Mode::Assistant && self.allow {
             self.command_target = desktop::CommandTarget::snapshot(window);
@@ -529,7 +532,7 @@ impl App {
     }
     fn run_commands(
         &mut self,
-        actions: Vec<intent::Action>,
+        mut actions: Vec<intent::Action>,
         approved: Option<Vec<crate::programs::Choice>>,
     ) {
         let has_programs = actions.iter().any(|a| a.app_query().is_some());
@@ -556,12 +559,13 @@ impl App {
                 let choices = if let Some(approved) = approved {
                     approved
                 } else {
+                    desktop::resolve_increase(&mut actions, desktop::current_volume)?;
                     let choices = catalog.resolve(&actions)?;
                     if actions.len() > 1
                         || actions.iter().any(intent::Action::confirmation)
                         || choices.iter().any(crate::programs::Choice::needs_review)
                     {
-                        return Ok(Event::Applications(id, actions, choices));
+                        return Ok(Event::ReviewCommands(id, actions, choices));
                     }
                     choices
                 };
@@ -570,7 +574,7 @@ impl App {
                     if let Some(query) = action.app_query() {
                         catalog.launch(query, &choices, &cancelled)
                     } else {
-                        desktop::execute(action, target)
+                        desktop::execute(action, target, cancelled)
                     }
                 })?;
                 Ok(Event::Result(id, report))
@@ -652,7 +656,7 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Event::Press(mode, w) if !self.config_open => self.start(mode, w),
+                Event::Press(mode, w) if !self.config_open => self.start(mode, Some(w)),
                 Event::Cancel => {
                     if self.config_open && self.busy {
                         self.message = "Проверка подключения отменена".into();
@@ -728,7 +732,7 @@ impl App {
                     self.finish(&msg);
                 }
                 Event::Answer(id, t) if self.id() == id => self.answer(t),
-                Event::Applications(id, actions, choices)
+                Event::ReviewCommands(id, actions, choices)
                     if self.id() == id
                         && self.allow
                         && self.mode == Some(Mode::Assistant)

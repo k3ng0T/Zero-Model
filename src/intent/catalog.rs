@@ -245,8 +245,8 @@ pub const TOOLS: &[Tool] = &[
         action: Action::Adjust(5),
         ru: "громче",
         en: "volume up",
-        tip_ru: "Повысить на 5 процентных пунктов",
-        tip_en: "Increase by 5 percentage points",
+        tip_ru: "Повысить на 5 процентных пунктов. От 80% нужно подтверждение",
+        tip_en: "Raise by 5 percentage points. Levels of 80% or more require confirmation",
         aliases: &["сделай громче", "louder"],
     },
     Tool {

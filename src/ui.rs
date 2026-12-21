@@ -279,11 +279,11 @@ impl App {
                 }else if !self.recording{
                     if main_button(ui,"Диктовка")
                         .on_hover_text("Записать в черновик. Для ввода в приложение удерживайте горячую клавишу. Для проверки перетащите сюда WAV PCM16.")
-                        .clicked(){self.start(Mode::Dictate,0)}
-                    if ui.button("Спросить").on_hover_text("Начать голосовую команду или вопрос").clicked(){self.start(Mode::Assistant,0)}
+                        .clicked(){self.start(Mode::Dictate,None)}
+                    if ui.button("Спросить").on_hover_text("Начать голосовую команду или вопрос").clicked(){self.start(Mode::Assistant,None)}
                     if ui.button("Live · голос")
                         .on_hover_text("Слушает непрерывно. Каждая фраза после паузы передаётся выбранному сервису. Команды только в предпросмотре.")
-                        .clicked(){self.start(Mode::Live,0)}
+                        .clicked(){self.start(Mode::Live,None)}
                 }
                 if self.speech_stop.is_some() && ui.button("Прервать озвучку").on_hover_text("Сохранить ответ и продолжить Live. Esc останавливает весь сеанс.").clicked(){self.stop_speaking()}
                 if ui.add_enabled(self.recording||self.busy,Button::new("Стоп · Esc")).clicked(){self.cancel()}

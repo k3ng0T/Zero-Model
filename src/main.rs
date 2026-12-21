@@ -49,7 +49,7 @@ enum Event {
     Answer(u64, String),
     Spoken(u64, String),
     Preview(u64, Vec<Action>),
-    Applications(u64, Vec<Action>, Vec<programs::Choice>),
+    ReviewCommands(u64, Vec<Action>, Vec<programs::Choice>),
     Result(u64, String),
     Error(u64, String),
     Models(u64, Vec<String>),

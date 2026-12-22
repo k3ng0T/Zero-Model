@@ -84,6 +84,23 @@ impl Follow {
 mod tests {
     use super::*;
     #[test]
+    fn small_or_low_contrast_changes_do_not_trigger_analysis() {
+        let original = Scene::new(&capture::fixture(1));
+        let mut updated = Scene::new(&capture::fixture(1));
+        for rgb in &mut updated.samples {
+            rgb[1] += 24;
+        }
+        assert!(!original.changed(&updated));
+        let below = GRID * GRID * 4 / 100;
+        for rgb in &mut updated.samples[..below] {
+            rgb[1] += 1;
+        }
+        assert!(!original.changed(&updated));
+        updated.samples[below][1] += 1;
+        assert!(original.changed(&updated));
+    }
+
+    #[test]
     fn changes_have_a_cooldown_limit_and_expiry() {
         let now = Instant::now();
         let mut f = Follow::new(now);

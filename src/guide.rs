@@ -176,6 +176,16 @@ impl Lookup {
         }
     }
     fn poll(&mut self, rect: RECT, now: Instant) -> Option<Point> {
+        // Check the previous request before a retry resets its timestamp.
+        // Discard delayed replies even if the window moved away and back.
+        if self.requested_in != Some(rect)
+            || self
+                .last
+                .is_some_and(|t| now.duration_since(t) > Duration::from_secs(1))
+        {
+            self.bounds = None;
+            self.requested_in = None;
+        }
         if let Ok(hit) = self.rx.try_recv() {
             self.pending = false;
             self.bounds = hit
@@ -183,27 +193,15 @@ impl Lookup {
                 .filter(|_| self.requested_in == Some(rect))
                 .and_then(|(el, role)| (*self.role.get_or_insert(role) == role).then_some(el));
         }
-        if self.requested_in != Some(rect) {
-            self.bounds = None;
-            if !self.pending {
-                self.last = None
-            }
-        }
         if !self.pending
-            && self
-                .last
-                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(650))
+            && (self.requested_in.is_none()
+                || self
+                    .last
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(650)))
         {
             self.pending = self.tx.try_send(()).is_ok();
             self.requested_in = Some(rect);
             self.last = Some(now);
-        }
-        if self.pending
-            && self
-                .last
-                .is_some_and(|t| now.duration_since(t) > Duration::from_secs(1))
-        {
-            self.bounds = None;
         }
         normalize(rect, self.bounds?)
     }
@@ -254,6 +252,7 @@ impl Guide {
             .filter(|_| source.validate().is_ok())
         else {
             self.ring = None;
+            self.point = None;
             self.note = Some("Границы изменились. Нужен свежий кадр.");
             return None;
         };
@@ -290,6 +289,71 @@ impl Guide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_lookup_cannot_restore_a_stale_marker() {
+        // Simulate an unresponsive UI Automation provider using bounded channels.
+        let (tx, requests) = mpsc::sync_channel(1);
+        let (replies, rx) = mpsc::sync_channel(1);
+        let mut lookup = Lookup {
+            tx,
+            rx,
+            role: None,
+            pending: false,
+            last: None,
+            bounds: None,
+            requested_in: None,
+        };
+        let window = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 200,
+        };
+        let button = RECT {
+            left: 80,
+            top: 30,
+            right: 120,
+            bottom: 70,
+        };
+        let t = Instant::now();
+        assert_eq!(lookup.poll(window, t), None);
+        requests.try_recv().unwrap();
+        assert_eq!(lookup.poll(window, t + Duration::from_millis(1100)), None);
+        assert!(
+            requests.try_recv().is_err(),
+            "No backlog while the provider is busy"
+        );
+        replies.send(Ok((button, 1))).unwrap();
+        let retry = t + Duration::from_millis(1200);
+        assert_eq!(
+            lookup.poll(window, retry),
+            None,
+            "Stale result must stay hidden"
+        );
+        assert!(lookup.role.is_none(), "A stale hit must not pin the role");
+        requests.try_recv().unwrap();
+        replies.send(Ok((button, 2))).unwrap();
+        assert_eq!(
+            lookup.poll(window, retry + Duration::from_millis(10)),
+            Some((250, 250))
+        );
+
+        let next = retry + Duration::from_millis(700);
+        lookup.poll(window, next);
+        requests.try_recv().unwrap();
+        let moved = RECT {
+            left: 10,
+            right: 410,
+            ..window
+        };
+        assert_eq!(lookup.poll(moved, next + Duration::from_millis(10)), None);
+        replies.send(Ok((button, 2))).unwrap();
+        assert_eq!(lookup.poll(moved, next + Duration::from_millis(20)), None);
+        requests.try_recv().unwrap();
+        replies.send(Ok((button, 3))).unwrap();
+        assert_eq!(lookup.poll(moved, next + Duration::from_millis(30)), None);
+    }
+
     #[test]
     fn marker_obeys_crop_and_negative_monitor_origin() {
         let area = Region {

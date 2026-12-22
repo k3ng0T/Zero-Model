@@ -81,6 +81,66 @@ async fn drain(app: &mut App) {
     panic!("workflow did not finish: {}", app.status);
 }
 #[tokio::test]
+async fn simulated_stream_clears_stale_points_and_stops_on_source_loss() {
+    let mut a = app();
+    let ctx = a.bus.ctx.clone();
+    let (stream, feed) = capture::Stream::simulated();
+    a.screen.stream = Some(stream);
+    a.screen.connected = true;
+    a.screen.continuous = true;
+    a.screen.mode = vision::Mode::Guide;
+    a.screen.hide_preview = true;
+    a.screen.follow = Some(vision::Follow::new(Instant::now()));
+    let base = Instant::now();
+    let frame = |index, ms| {
+        let mut p = capture::fixture(index);
+        Arc::get_mut(&mut p).unwrap().time = base + Duration::from_millis(ms);
+        p
+    };
+    let original = frame(1, 0);
+    feed(Some(original.clone()));
+    a.poll_screen(&ctx);
+    assert!(a.screen.picture.is_none());
+    a.screen_update(&ctx, vision::Update::Picture(original));
+    a.busy = true;
+    a.screen.follow.as_mut().unwrap().ready = base;
+    feed(Some(frame(2, 1)));
+    feed(Some(frame(3, 2)));
+    a.poll_screen(&ctx);
+    assert!(a.screen.picture.is_none());
+    assert_eq!(
+        a.screen.displayed.as_ref().unwrap().time,
+        base + Duration::from_millis(2)
+    );
+    let follow = a.screen.follow.as_ref().unwrap();
+    assert!(follow.waiting());
+    assert_eq!(follow.remaining, 6);
+    a.screen_update(&ctx, vision::Update::Point(500, 500));
+    assert!(a.screen.point.is_none() && a.screen.guide.is_none());
+
+    // The screen reverted while the previous request was in flight.
+    let before = a.id();
+    feed(Some(frame(1, 3)));
+    a.busy = false;
+    a.screen.hide_preview = false;
+    a.poll_screen(&ctx);
+    assert!(a.screen.picture.is_some());
+    assert!(!a.screen.follow.as_ref().unwrap().waiting());
+    assert_eq!(a.id(), before);
+    assert!(!a.busy && a.handle.is_none());
+
+    a.screen.hide_preview = true;
+    a.poll_screen(&ctx);
+    assert!(a.screen.picture.is_none());
+    feed(None);
+    a.poll_screen(&ctx);
+    assert_ne!(a.id(), before);
+    assert!(!a.screen.connected && a.screen.stream.is_none());
+    assert!(a.screen.follow.is_none() && a.screen.displayed.is_none());
+    assert!(a.status.contains("Источник закрыт"));
+}
+
+#[tokio::test]
 async fn dry_run_preview_does_not_grant_execution() {
     let mut a = app();
     let (port, request) = sequence(

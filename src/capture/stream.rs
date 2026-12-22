@@ -51,6 +51,30 @@ pub struct Stream {
     pub game: bool,
 }
 impl Stream {
+    #[cfg(test)]
+    pub fn simulated() -> (Self, impl Fn(Option<Arc<Frame>>)) {
+        // Drive the real single-frame slot without opening a capture device.
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        let input = slot.clone();
+        let feed = move |frame| {
+            let mut state = input.lock().unwrap();
+            if let Some(image) = frame {
+                state.publish(image);
+            } else {
+                state.frame = None;
+                state.ended = Some("Источник закрыт".into());
+            }
+        };
+        (
+            Self {
+                slot,
+                stop: Arc::new(AtomicBool::new(false)),
+                worker: thread::current(),
+                game: true,
+            },
+            feed,
+        )
+    }
     pub fn start(source: Source, area: Option<Region>, game: bool, ctx: UiContext) -> Result<Self> {
         let slot = Arc::new(Mutex::new(Slot::default()));
         let stop = Arc::new(AtomicBool::new(false));

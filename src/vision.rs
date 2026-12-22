@@ -71,6 +71,7 @@ pub struct Screen {
     pub open: bool,
     pub sources: Vec<Source>,
     pub selected: Option<Source>,
+    pub locked_title: Option<String>,
     pub mode: Mode,
     pub connected: bool,
     pub picture: Option<eframe::egui::TextureHandle>,
@@ -79,7 +80,7 @@ pub struct Screen {
     pub scroll_to_approval: bool,
     pub log: Vec<String>,
     pub timing: Option<String>,
-    pub previous: Option<(String, String)>,
+    pub previous: Option<crate::session::History>,
 }
 impl Screen {
     pub fn capture_limit(&self) -> usize {
@@ -114,6 +115,7 @@ impl Screen {
         self.drag = None;
         self.reset_turn();
         self.previous = None;
+        self.locked_title = None;
         self.connected = false;
     }
 }
@@ -324,7 +326,7 @@ pub struct Request {
     pub mode: Mode,
     pub source: Source,
     pub question: String,
-    pub previous: Option<(String, String)>,
+    pub previous: Option<crate::session::History>,
     pub job: Job,
 }
 impl Request {
@@ -333,6 +335,7 @@ impl Request {
         area: Option<capture::Region>,
         mut cached: Option<Arc<Frame>>,
         limit: usize,
+        locked_title: Option<String>,
     ) -> Result<()> {
         ensure!(
             !self.mode.acts() || (area.is_none() && cached.is_none()),
@@ -340,7 +343,18 @@ impl Request {
         );
         let source = self.source.clone();
         self.advance(
-            move || snapshot(source.clone(), area, cached.take(), Some(limit)),
+            move || {
+                let frame = snapshot(source.clone(), area, cached.take(), Some(limit));
+                let expected = locked_title.clone();
+                async move {
+                    let picture = frame.await?;
+                    ensure!(
+                        expected.is_none() || picture.caption == expected,
+                        "После запуска заголовок окна изменился. Выберите источник заново."
+                    );
+                    Ok(picture)
+                }
+            },
             controls::review,
         )
         .await

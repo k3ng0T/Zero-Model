@@ -106,6 +106,260 @@ async fn approval_without_a_current_marked_frame_is_discarded() {
         );
     }
 }
+fn simulated_live(a: &mut App, direct: bool) {
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    a.live.start(direct, false);
+}
+
+#[tokio::test]
+async fn spoken_notes_are_local_and_dictation_stays_literal() {
+    let mut a = app();
+    a.mode = Some(Mode::Dictate);
+    let phrase = "Заметка: Открой Блокнот!";
+    a.accept_transcript(phrase.into());
+    assert!(a.board.active().notes.is_empty());
+    assert_eq!(a.transcript, phrase);
+    a.cancel();
+    simulated_live(&mut a, false);
+    a.screen.connected = true;
+    a.accept_transcript(phrase.into());
+    a.accept_transcript("OK Kinny, note: Mail 42".into());
+    assert_eq!(a.board.active().notes, "Открой Блокнот!\nMail 42");
+    assert!(a.screen.previous.is_none() && a.history.is_empty() && !a.busy);
+    assert!(a.pending_commands.is_none() && a.live_preview.is_none());
+}
+
+#[tokio::test]
+async fn typed_live_correction_discards_pending_microphone_audio() {
+    let mut a = app();
+    simulated_live(&mut a, false);
+    let ctx = a.bus.ctx.clone();
+    a.bus.send(Event::SpeechStarted(a.capture_id));
+    a.events(&ctx);
+    a.input = "note follow-up".into();
+    a.submit();
+    a.bus.send(Event::Audio(a.capture_id, vec![44; 8000]));
+    a.events(&ctx);
+    assert_eq!(a.board.active().notes, "follow-up");
+    assert!(!a.busy && a.live.turns == 1 && a.recording);
+    a.bus.send(Event::SpeechStarted(a.capture_id));
+    a.events(&ctx);
+    assert!(!a.live.ignore_utterance);
+}
+
+#[tokio::test]
+async fn live_two_clarifications_send_scoped_screen_history_only() {
+    let mut a = app();
+    simulated_live(&mut a, false);
+    a.history.push(("private-chat".into(), "hidden".into()));
+    a.screen.connected = true;
+    let (port, server) = sequence(
+        200,
+        vec![
+            reply_sse("первая"),
+            reply_sse("вторая"),
+            reply_sse("третья"),
+        ],
+    );
+    a.cfg.ollama_port = port;
+    for phrase in ["первый запрос", "уточни выбор", "а второй из них?"]
+    {
+        a.invalidate();
+        a.transcript = phrase.into();
+        let mut r = vision_request(&a, vision::Mode::Ask);
+        r.question = phrase.into();
+        r.previous = a.screen.previous.clone();
+        r.advance(|| std::future::ready(Ok(capture::fixture(1))), fake_action)
+            .await
+            .unwrap();
+        a.events(&a.bus.ctx.clone());
+    }
+    let requests = server.join().unwrap();
+    let last = String::from_utf8_lossy(&requests[2]);
+    for part in [
+        "первый запрос",
+        "первая",
+        "уточни выбор",
+        "вторая",
+        "а второй из них?",
+    ] {
+        assert!(last.contains(part), "{part}")
+    }
+    assert!(!last.contains("private-chat"));
+    assert_eq!(a.screen.previous.as_ref().unwrap().len(), 3);
+    assert_eq!(a.history.len(), 1);
+    a.cancel();
+    assert!(a.screen.previous.is_none());
+}
+
+#[tokio::test]
+async fn switching_tasks_revokes_live_authority_and_preserves_only_own_chat() {
+    let mut a = app();
+    a.allow = true;
+    a.board.share = true;
+    a.board.cards.push(crate::session::Card {
+        name: "другая".into(),
+        ..Default::default()
+    });
+    for i in 1..=10 {
+        a.transcript = format!("не менять имя {i}");
+        a.answer(format!("ответ {i}"));
+        if [2, 5, 10].contains(&i) {
+            assert_eq!(a.history.len(), i)
+        }
+    }
+    simulated_live(&mut a, true);
+    a.screen.connected = true;
+    a.screen.selected = Some(vision_request(&a, vision::Mode::Ask).source);
+    a.direct_frame = true;
+    let old = a.id();
+    let cid = a.capture_id;
+    a.switch_task(1);
+    a.bus.send(Event::Answer(old, "late".into()));
+    a.bus
+        .send(Event::DirectDone(old, "past".into(), "past".into()));
+    a.bus.send(Event::Audio(cid, vec![1; 500]));
+    a.bus
+        .send(Event::Proposal(old, vec![intent::Action::Volume(10)]));
+    a.events(&a.bus.ctx.clone());
+    assert!(a.history.is_empty() && a.output.is_empty() && !a.recording && !a.allow);
+    assert!(a.screen.selected.is_none() && !a.screen.connected && !a.direct_frame);
+    assert!(!a.board.share && a.pending_commands.is_none() && a.live.direct_history.is_empty());
+    a.input = "Заметка Открой Блокнот".into();
+    a.submit();
+    assert_eq!(a.board.active().notes, "Открой Блокнот");
+    assert!(!a.busy && a.history.is_empty());
+    a.switch_task(0);
+    assert_eq!(a.history.len(), 10);
+    assert_eq!(a.history[9].0, "не менять имя 10");
+    assert!(a.board.active().notes.is_empty());
+}
+
+#[tokio::test]
+async fn routine_and_live_handoff_always_stop_for_confirmation() {
+    let mut a = app();
+    a.allow = true;
+    a.board.active_mut().routines.push("громкость 35".into());
+    a.run_routine(0);
+    assert!(a.pending_commands.is_some() && !a.busy);
+    a.cancel();
+    simulated_live(&mut a, false);
+    a.input = "Открой калькулятор и покажи, где настройки".into();
+    a.submit();
+    a.events(&a.bus.ctx.clone());
+    assert!(a.live_preview.is_some() && a.pending_commands.is_none() && a.recording);
+    let old = a.id();
+    a.review_live();
+    assert!(a.pending_commands.is_some() && !a.recording && !a.screen.connected);
+    assert_eq!(a.guide_request.as_deref(), Some("Покажи где настройки"));
+    let receipt = || crate::launch::Receipt {
+        status: "test".into(),
+        source: capture::Source::Window {
+            handle: 0,
+            pid: 0,
+            created: 0,
+            title: "mock".into(),
+        },
+    };
+    a.bus.send(Event::Guided(old, receipt()));
+    a.events(&a.bus.ctx.clone());
+    assert!(a.offered.is_none());
+    a.pending_commands = None;
+    a.bus.send(Event::Guided(a.id(), receipt()));
+    a.events(&a.bus.ctx.clone());
+    assert!(a.offered.is_some() && !a.screen.connected && !a.busy);
+    a.offered.as_mut().unwrap().1 = Instant::now();
+    a.accept_guide();
+    assert!(a.offered.is_none() && !a.screen.connected && !a.busy);
+}
+
+#[tokio::test]
+async fn live_screen_action_becomes_only_a_draft_and_forgets_authority() {
+    let mut a = app();
+    simulated_live(&mut a, false);
+    a.screen.connected = true;
+    a.screen.mode = vision::Mode::Drive;
+    a.transcript = "введи пример".into();
+    a.live.action_ready = true;
+    a.prepare_screen_action();
+    assert!(!a.screen.connected && !a.recording && !a.busy);
+    assert_eq!(a.input, "введи пример");
+    assert!(a.screen.pending.is_none());
+}
+
+#[tokio::test]
+async fn pause_budget_and_dnd_close_mic_without_replaying_requests() {
+    let mut a = app();
+    let ctx = a.bus.ctx.clone();
+    simulated_live(&mut a, false);
+    a.voice.standby = true;
+    a.cfg.live_turns = 1;
+    a.input = "note first".into();
+    a.submit();
+    a.input = "note second".into();
+    a.submit();
+    assert!(a.live.paused && !a.recording && a.last_standby);
+    assert_eq!(a.board.active().notes, "first");
+    a.dnd = true;
+    a.start(Mode::Live, None);
+    assert!(!a.recording && a.status.contains("Не беспокоить"));
+    a.dnd = false;
+    simulated_live(&mut a, false);
+    a.live.started = Some(Instant::now() - Duration::from_secs(61));
+    a.cfg.live_minutes = 1;
+    a.poll_session(&ctx);
+    assert!(a.live.paused && !a.recording);
+    simulated_live(&mut a, false);
+    a.input = "пауза диалога".into();
+    a.submit();
+    assert!(a.live.paused && !a.recording);
+}
+
+#[tokio::test]
+async fn direct_cancel_disconnect_reconnect_and_stale_audio_are_isolated() {
+    let mut a = app();
+    let ctx = a.bus.ctx.clone();
+    a.cfg.direct.provider = crate::realtime::Provider::OpenAI;
+    assert!(a.check_direct(true).is_err());
+    a.cfg.offline = false;
+    a.screen.connected = true;
+    a.screen.selected = Some(vision_request(&a, vision::Mode::Ask).source);
+    assert!(a.check_direct(false).is_err());
+    a.screen.mode = vision::Mode::Drive;
+    assert!(a.check_direct(true).is_err());
+    a.cancel();
+    simulated_live(&mut a, true);
+    let stop = Arc::new(AtomicBool::new(false));
+    a.speech_stop = Some(stop.clone());
+    let old = a.id();
+    a.bus.send(Event::SpeechStarted(a.capture_id));
+    a.events(&ctx);
+    assert!(stop.load(Ordering::Acquire));
+    a.interrupt_turn();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    a.bus.send(Event::DirectInput(a.capture_id, rx));
+    a.bus
+        .send(Event::DirectDone(old, "old".into(), "old".into()));
+    a.events(&ctx);
+    assert!(tx.is_closed() && !a.busy && a.live.turns == 0 && a.recording);
+    let interrupted = a.id();
+    a.bus.send(Event::Error(interrupted, "обрыв".into()));
+    a.events(&ctx);
+    assert!(!a.recording && a.live.paused && !a.screen.connected);
+    simulated_live(&mut a, true);
+    a.bus
+        .send(Event::DirectDone(interrupted, "old".into(), "old".into()));
+    a.bus.send(Event::Proposal(
+        interrupted,
+        vec![intent::Action::Volume(10)],
+    ));
+    a.bus
+        .send(Event::DirectDone(a.id(), "new".into(), "now".into()));
+    a.events(&ctx);
+    assert_eq!(a.live.direct_history, vec![("new".into(), "now".into())]);
+    assert!(a.pending_commands.is_none() && a.history.is_empty() && a.live_preview.is_none());
+}
 #[tokio::test]
 async fn replan_needs_a_changed_frame_and_never_replays_a_sent_step() {
     let mut a = app();
@@ -207,7 +461,7 @@ async fn cancelled_or_mismatched_mode_stops_before_capture() {
             .is_err());
         let req = vision_request(&a, mode);
         assert!(req
-            .run(None, Some(capture::fixture(0)), 1600)
+            .run(None, Some(capture::fixture(0)), 1600, None)
             .await
             .is_err());
         let req = vision_request(&a, mode);
@@ -230,7 +484,7 @@ async fn drive_never_accepts_monitor_crop_live_or_expired_consent() {
             size: [100, 100],
             edges: [1, 1, 40, 40],
         };
-        assert!(req.run(Some(crop), None, 1600).await.is_err());
+        assert!(req.run(Some(crop), None, 1600, None).await.is_err());
         let mut req = vision_request(&a, mode);
         req.source = capture::Source::Monitor {
             handle: 0,

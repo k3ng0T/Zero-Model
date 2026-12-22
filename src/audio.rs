@@ -24,6 +24,7 @@ pub use echo::Echo;
 
 #[derive(Default)]
 pub struct Recording {
+    pub direct: Option<crate::realtime::Mic>,
     pub diagnostic: bool,
     pub live: bool,
     pub dictate: bool,
@@ -358,7 +359,7 @@ fn check_start(stop: &AtomicBool) -> Result<()> {
 
 pub fn record(
     name: &str,
-    opts: Recording,
+    mut opts: Recording,
     stop: Arc<AtomicBool>,
     mut on_start: impl FnMut(),
     mut on_audio: impl FnMut(Vec<i16>),
@@ -468,14 +469,22 @@ pub fn record(
                 let waiting = vad.speech.is_empty();
                 if let Some(utterance) = vad.push(chunk) {
                     last_partial = 0;
-                    if activation::speech_like(&utterance, opts.noisy) {
+                    let valid = activation::speech_like(&utterance, opts.noisy);
+                    if let Some(mic) = &mut opts.direct {
+                        mic.finish(&utterance, valid)?;
+                    } else if valid {
                         on_audio(utterance)
                     } else {
                         // End the UI turn without calling a recognizer.
                         on_audio(Vec::new())
                     }
-                } else if waiting && !vad.speech.is_empty() {
-                    on_start()
+                } else if !vad.speech.is_empty() {
+                    if waiting {
+                        on_start()
+                    }
+                    if let Some(mic) = &mut opts.direct {
+                        mic.push(&vad.speech)?;
+                    }
                 }
             }
             audio.drain(..end);

@@ -233,7 +233,7 @@ fn owned_window() -> Result<()> {
             Ok(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? })
         })?
     };
-    eprintln!("launch: {report}");
+    eprintln!("launch: {}", report.status);
     let mut lab = lab.unwrap();
     let pid = lab.0.id();
     let title = format!("Zero Model Test {pid}");
@@ -250,6 +250,7 @@ fn owned_window() -> Result<()> {
         created,
         title,
     };
+    assert_eq!(source, report.source);
     let toggle = Step::Toggle {
         name: "Проверка".into(),
     };

@@ -12,6 +12,8 @@ mod hotkeys;
 mod intent;
 mod launch;
 mod programs;
+mod realtime;
+mod session;
 mod ui;
 mod vision;
 mod voice;
@@ -53,6 +55,10 @@ enum Event {
     Proposal(u64, Vec<Action>),
     Preview(u64, Vec<Action>, String),
     ReviewCommands(u64, Vec<Action>, Vec<programs::Choice>),
+    Guided(u64, launch::Receipt),
+    DirectInput(u64, tokio::sync::mpsc::Receiver<realtime::Chunk>),
+    DirectText(u64, String),
+    DirectDone(u64, String, String),
     Result(u64, String),
     Error(u64, String),
     Models(u64, Vec<String>),

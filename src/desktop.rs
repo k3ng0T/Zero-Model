@@ -467,6 +467,18 @@ pub fn resolve_increase(actions: &mut [Action], read: impl FnOnce() -> Result<u8
     }
     Ok(())
 }
+pub fn launch_builtin(name: &str, cancelled: &impl Fn() -> bool) -> Result<crate::launch::Receipt> {
+    let root = PathBuf::from(std::env::var_os("SystemRoot").context("Нет SystemRoot")?);
+    let path = match name {
+        "Notepad" => root.join("System32/notepad.exe"),
+        "Calculator" => root.join("System32/calc.exe"),
+        "Paint" => root.join("System32/mspaint.exe"),
+        "Explorer" => root.join("explorer.exe"),
+        _ => bail!("Приложение должно пройти проверку каталога Windows"),
+    };
+    crate::launch::open(name, &path.to_string_lossy(), cancelled)
+}
+
 pub fn execute(
     action: &Action,
     target: Option<CommandTarget>,
@@ -478,17 +490,7 @@ pub fn execute(
             .check()
     };
     match action {
-        Action::App(name) => {
-            let root = PathBuf::from(std::env::var_os("SystemRoot").context("Нет SystemRoot")?);
-            let path = match *name {
-                "Notepad" => root.join("System32/notepad.exe"),
-                "Calculator" => root.join("System32/calc.exe"),
-                "Paint" => root.join("System32/mspaint.exe"),
-                "Explorer" => root.join("explorer.exe"),
-                _ => bail!("Приложение должно пройти проверку каталога Windows"),
-            };
-            return crate::launch::open(name, &path.to_string_lossy(), &cancelled);
-        }
+        Action::App(name) => return Ok(launch_builtin(name, &cancelled)?.status),
         Action::FindApp(_) => bail!("Приложение не выбрано"),
         Action::Settings(page) => launch(&format!("ms-settings:{page}"))?,
         Action::Folder(folder) => launch(&known_folder(*folder)?)?,

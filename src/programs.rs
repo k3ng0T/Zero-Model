@@ -256,7 +256,7 @@ impl Catalog {
         query: &str,
         choices: &[Choice],
         cancelled: &impl Fn() -> bool,
-    ) -> Result<String> {
+    ) -> Result<crate::launch::Receipt> {
         let (selected, item) = self.selected(query, choices)?;
         match (&selected.source, item) {
             (Source::Windows(_), Some(item)) => {

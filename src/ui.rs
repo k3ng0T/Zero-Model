@@ -5,6 +5,7 @@ use crate::{
 };
 use eframe::egui::*;
 mod screen;
+mod session;
 const BASE: Color32 = Color32::from_rgb(15, 19, 26);
 const PANEL: Color32 = Color32::from_rgb(26, 32, 43);
 const MINT: Color32 = Color32::from_rgb(112, 232, 202);
@@ -298,7 +299,7 @@ impl App {
                 if self.speech_stop.is_some() && ui.button("Прервать озвучку").on_hover_text("Сохранить ответ и продолжить Live. Esc останавливает весь сеанс.").clicked(){self.stop_speaking()}
                 if ui.add_enabled(self.recording||self.busy||self.screen.connected||self.screen.stream.is_some(),Button::new("Стоп · Esc")).clicked(){self.cancel()}
             });
-            if self.cfg.tts {
+            if self.cfg.tts || self.cfg.direct.provider != crate::realtime::Provider::Off {
                 ui.add_enabled(!self.recording,Checkbox::new(&mut self.headphones,"Я в наушниках · озвучивать ответы в Live"))
                     .on_hover_text("Динамики могут запустить повторное распознавание собственного ответа. Для разговора с перебиванием используйте наушники.");
             }
@@ -311,34 +312,38 @@ impl App {
                     .on_hover_text("Сравнивает высоту голоса до отправки фразы. Встречаются ошибки. Перебивание после конца фразы, предварительный текст выключен. В режиме «По имени» фильтр работает всегда.");
             }
             hint(ui,format!("Удерживайте Ctrl + Shift + {} для диктовки или Ctrl + Shift + {} для ассистента.",self.cfg.dictate_key,self.cfg.assistant_key));
-            hint(
-                ui,
-                format!(
-                    "Аудио  {:?}    ·    Чат  {}    ·    {}",
-                    self.cfg.speech,
-                    match self.cfg.chat {
-                        Chat::Off => "выключен",
-                        Chat::Groq => "Groq",
-                        Chat::OpenRouter => "OpenRouter",
-                        Chat::Ollama => "Ollama",
-                        Chat::Local => "Local",
-                    },
-                    if self.screen.connected {
-                        "Экран подключён · Esc отключает"
-                    } else {
-                        "Экран не передаётся"
-                    }
-                ),
-            );
+            if !self.live.direct {
+                hint(
+                    ui,
+                    format!(
+                        "Аудио  {:?}    ·    Чат  {}    ·    {}",
+                        self.cfg.speech,
+                        match self.cfg.chat {
+                            Chat::Off => "выключен",
+                            Chat::Groq => "Groq",
+                            Chat::OpenRouter => "OpenRouter",
+                            Chat::Ollama => "Ollama",
+                            Chat::Local => "Local",
+                        },
+                        if self.screen.connected {
+                            "Экран подключён · Esc отключает"
+                        } else {
+                            "Экран не передаётся"
+                        }
+                    ),
+                );
+            }
             if self.recording && self.mode == Some(Mode::Live) {
                 ui.colored_label(
                     WARN,
-                    if self.voice.standby { "Микрофон открыт · обращение проверяется на ПК. После обращения одна фраза уходит на распознавание. Esc для выхода." }
+                    if self.live.direct {"Прямой Live · речь передаётся по мере произнесения. Для остановки нажмите Esc."}
+                    else if self.voice.standby { "Микрофон открыт · обращение проверяется на ПК. После обращения одна фраза уходит на распознавание. Esc для выхода." }
                     else if self.cfg.wake { "Live · локально жду «Окей, Кинни» перед каждой просьбой. Esc завершает сеанс." }
                     else { "Микрофон открыт. Каждая фраза уходит на распознавание. Esc завершает сеанс." },
                 );
             }
         });
+        self.session_panel(ui);
         if self.screen.open {
             self.screen_panel(ui);
         }
@@ -505,10 +510,18 @@ impl App {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            hint(ui, format!("В памяти диалога · {}", self.history.len()));
+            let messages = if self.live.direct {
+                self.live.direct_history.len()
+            } else if self.screen.connected {
+                self.screen.previous.as_ref().map_or(0, Vec::len)
+            } else {
+                self.history.len()
+            };
+            hint(ui, format!("В памяти диалога · {messages}"));
             if ui.small_button("Очистить").clicked() {
                 self.cancel();
                 self.history.clear();
+                self.board.active_mut().last = None;
                 self.transcript.clear();
                 self.output.clear();
                 self.input.clear();
@@ -532,6 +545,7 @@ impl App {
                 self.message.clear();
             }
             if self.draft.offline {
+                self.draft.direct.provider = crate::realtime::Provider::Off;
                 if !self.draft.speech.local() {
                     self.draft.speech = Speech::Whisper;
                 }
@@ -570,6 +584,7 @@ impl App {
             ui.colored_label(WARN, &self.message);
         }
         self.key_settings(ui);
+        self.session_settings(ui);
         card(ui, |ui| {
             title(ui, "РАСПОЗНАВАНИЕ РЕЧИ");
             ui.horizontal_wrapped(|ui| {
@@ -898,6 +913,9 @@ impl App {
             for (i, label, service) in [
                 (0, "Groq", Service::Groq),
                 (1, "OpenRouter", Service::OpenRouter),
+                (2, "OpenAI Live", Service::OpenAI),
+                (3, "Gemini Live", Service::Gemini),
+                (4, "Qwen Live", Service::Qwen),
             ] {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(label);

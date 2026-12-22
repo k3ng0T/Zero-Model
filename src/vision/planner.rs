@@ -79,10 +79,11 @@ impl Plan {
         self.executed.push((key(step), report.clone()));
         report
     }
-    pub(super) fn context(&self, goal: &str, previous: &Option<(String, String)>) -> String {
+    pub(super) fn context(&self, goal: &str, previous: &Option<crate::session::History>) -> String {
         serde_json::json!({
             "user_goal":goal,
-            "previous_question_and_answer":previous,
+            "previous_question_and_answer":previous.as_ref().and_then(|h|h.last()),
+            "earlier_exchanges":previous.as_ref().map(|h|&h[..h.len().saturating_sub(1)]),
             "acknowledged_steps":self.executed,
             "targets_changed_before_dispatch":self.changes,
         })

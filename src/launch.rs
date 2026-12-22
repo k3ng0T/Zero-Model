@@ -184,7 +184,12 @@ fn process_identity(handle: HANDLE) -> Option<Process> {
         started.ok().filter(|_| pid != 0).map(|t| (pid, t))
     }
 }
-pub fn open(name: &str, path: &str, cancelled: &impl Fn() -> bool) -> Result<String> {
+pub struct Receipt {
+    pub status: String,
+    pub source: capture::Source,
+}
+
+pub fn open(name: &str, path: &str, cancelled: &impl Fn() -> bool) -> Result<Receipt> {
     run(name, cancelled, || unsafe {
         let target = HSTRING::from(path);
         let mut info = SHELLEXECUTEINFOW {
@@ -204,7 +209,7 @@ pub fn run(
     label: &str,
     cancelled: &impl Fn() -> bool,
     dispatch: impl FnOnce() -> Result<HANDLE>,
-) -> Result<String> {
+) -> Result<Receipt> {
     ensure!(!cancelled(), "Отменено");
     let before = windows(label, None)?;
     ensure!(!cancelled(), "Отменено");
@@ -233,7 +238,21 @@ pub fn run(
                     } else {
                         "Уже открытое окно активно"
                     };
-                    return Ok(format!("{status} · {label}"));
+                    let mut source = capture::Source::Window {
+                        handle: w.handle,
+                        pid: w.owner.0,
+                        created: w.owner.1,
+                        title: String::new(),
+                    };
+                    source.validate()?;
+                    let caption = source.caption()?.unwrap_or_default();
+                    if let capture::Source::Window { title, .. } = &mut source {
+                        *title = caption;
+                    }
+                    return Ok(Receipt {
+                        status: format!("{status} · {label}"),
+                        source,
+                    });
                 }
                 last = Some(w);
                 if expired {

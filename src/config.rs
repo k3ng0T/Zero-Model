@@ -44,6 +44,9 @@ pub enum Chat {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub live_minutes: u16,
+    pub live_turns: u16,
+    pub direct: crate::realtime::Profile,
     pub speech: Speech,
     pub chat: Chat,
     /// Off inherits the chat endpoint and model. Choosing a provider is explicit.
@@ -87,6 +90,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            live_minutes: 30,
+            live_turns: 60,
+            direct: Default::default(),
             speech: Speech::Groq,
             chat: Chat::Off,
             vision_provider: Chat::Off,
@@ -131,6 +137,7 @@ impl Default for Settings {
 impl Settings {
     /// Only applied on explicit selection. Connecting a screen is a separate action.
     pub fn use_groq(&mut self) {
+        self.direct.provider = crate::realtime::Provider::Off;
         self.game_audio = true;
         self.offline = false;
         self.speech = Speech::Groq;
@@ -239,6 +246,10 @@ impl Settings {
         Ok(())
     }
     fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=180).contains(&self.live_minutes) && (1..=300).contains(&self.live_turns),
+            "Проверьте лимиты Live"
+        );
         self.check_speech()?;
         ensure!(
             matches!(self.tts_language.as_str(), "" | "ru" | "en")
@@ -298,6 +309,9 @@ impl Settings {
 
 #[derive(Clone, Copy)]
 pub enum Service {
+    OpenAI,
+    Gemini,
+    Qwen,
     Groq,
     OpenRouter,
 }
@@ -307,6 +321,9 @@ impl Service {
     }
     fn env_name(self) -> &'static str {
         match self {
+            Self::OpenAI => "OPENAI_API_KEY",
+            Self::Gemini => "GEMINI_API_KEY",
+            Self::Qwen => "DASHSCOPE_API_KEY",
             Self::Groq => "GROQ_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
         }
@@ -420,6 +437,16 @@ mod tests {
         let mut s: Settings =
             serde_json::from_str(r#"{"speech":"Whisper","speaker_mode":true}"#).unwrap();
         assert!(s.game_audio && !s.duplex && !s.wake && s.pause_ms == 500);
+        assert_eq!((s.live_minutes, s.live_turns), (30, 60));
+        assert_eq!(s.direct.provider, crate::realtime::Provider::Off);
+        for (minutes, turns) in [(0, 1), (181, 1), (1, 0), (1, 301)] {
+            let invalid = Settings {
+                live_minutes: minutes,
+                live_turns: turns,
+                ..s.clone()
+            };
+            assert!(invalid.validate().is_err());
+        }
         for pause in [0, 299, 1501] {
             s.pause_ms = pause;
             assert!(s.check_speech().is_err());

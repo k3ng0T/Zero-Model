@@ -224,13 +224,17 @@ impl App {
             .as_ref()
             .and_then(capture::Stream::latest);
         self.screen.submitted = None;
+        let locked_title = self.screen.locked_title.clone();
         let request = vision::Request {
             api: self.api.clone(),
             settings: self.cfg.for_screen(),
             mode,
             source,
             question: self.transcript.clone(),
-            previous: self.screen.previous.clone(),
+            previous: Some(
+                self.board
+                    .with_context(self.screen.previous.as_ref().unwrap_or(&Vec::new())),
+            ),
             job: vision::Job {
                 mode,
                 id,
@@ -239,7 +243,7 @@ impl App {
             },
         };
         self.handle = Some(self.runtime.spawn(async move {
-            if let Err(e) = request.run(region, cached, limit).await {
+            if let Err(e) = request.run(region, cached, limit, locked_title).await {
                 bus.send(Event::Error(id, e.to_string()));
             }
         }));
@@ -320,7 +324,10 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = status,
-            Update::Step(report) => self.screen.log.push(report),
+            Update::Step(report) => {
+                self.board.active_mut().last = Some((Instant::now(), report.clone()));
+                self.screen.log.push(report)
+            }
             Update::Complete => self.screen.follow = None,
             Update::Finished(answer) => self.answer(answer),
         }

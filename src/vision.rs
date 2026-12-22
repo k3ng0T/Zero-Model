@@ -45,6 +45,7 @@ pub enum Update {
     Picture(Arc<Frame>),
     Status(String),
     Timing(String),
+    Measured(Duration, Duration, Duration, usize),
     Step(String),
     Confirm(Approval),
     Point(u16, u16),
@@ -370,7 +371,7 @@ impl Request {
     {
         let job = &self.job;
         ensure!(self.mode == job.mode, "Режим изменился");
-        self.settings.check_chat()?;
+        self.settings.check_image()?;
         ensure!(
             !self.mode.acts() || self.source.is_window(),
             "Управление возможно только в выбранном окне"
@@ -425,6 +426,12 @@ impl Request {
                 })
                 .await?;
             plan.check(job)?;
+            job.notify(Update::Measured(
+                age,
+                capture_time,
+                sent.elapsed(),
+                picture.jpeg.len(),
+            ));
             job.notify(Update::Timing(format!(
                 "Кадр {} · подготовка {} мс · возраст {} мс · JPEG {} КиБ · ответ модели {} мс",
                 idx + 1,

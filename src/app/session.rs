@@ -133,7 +133,7 @@ impl App {
             self.finish("Окно изменилось или время истекло. Выберите его заново.");
             return;
         }
-        if let Err(e) = self.cfg.for_screen().check_chat() {
+        if let Err(e) = self.cfg.for_screen().check_image() {
             self.finish(&e.to_string());
             return;
         }

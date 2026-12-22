@@ -74,6 +74,17 @@ impl Profile {
             Provider::Qwen => &self.qwen,
         }
     }
+    pub fn qwen_host(&self) -> Result<String> {
+        let id = self.workspace.trim();
+        ensure!(
+            (1..=63).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !id.starts_with('-')
+                && !id.ends_with('-'),
+            "Укажите ID рабочего пространства Qwen в Сингапуре"
+        );
+        Ok(format!("{id}.ap-southeast-1.maas.aliyuncs.com"))
+    }
     pub fn endpoint(&self) -> Result<String> {
         let model = self.model().trim();
         ensure!(
@@ -87,11 +98,7 @@ impl Profile {
             Provider::Off=>bail!("Прямой Live выключен"),
             Provider::OpenAI=>format!("wss://api.openai.com/v1/realtime?model={model}"),
             Provider::Gemini=>"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into(),
-            Provider::Qwen=>{
-                let id=self.workspace.trim();
-                ensure!((1..=63).contains(&id.len()) && id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-') && !id.starts_with('-') && !id.ends_with('-'),"Укажите ID рабочего пространства Qwen в Сингапуре");
-                format!("wss://{id}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model={model}")
-            }
+            Provider::Qwen=>format!("wss://{}/api-ws/v1/realtime?model={model}",self.qwen_host()?)
         })
     }
 }

@@ -57,7 +57,11 @@ impl App {
             return;
         };
         let mode = self.screen.mode;
-        let stream = !send || (!self.screen.single && !mode.acts());
+        if self.cfg.economy && !send {
+            self.finish("В режиме экономии доступны снимки по запросу");
+            return;
+        }
+        let stream = !self.cfg.economy && (!send || (!self.screen.single && !mode.acts()));
         let follow = send
             && stream
             && source.is_window()
@@ -65,7 +69,7 @@ impl App {
             && self.screen.continuous;
         self.cancel();
         if send {
-            if let Err(e) = self.cfg.for_screen().check_chat() {
+            if let Err(e) = self.cfg.for_screen().check_image() {
                 self.finish(&e.to_string());
                 return;
             }
@@ -203,7 +207,11 @@ impl App {
                 .as_ref()
                 .is_some_and(capture::Source::is_window)
         {
-            self.screen.follow = Some(vision::Follow::new(Instant::now()))
+            let mut follow = vision::Follow::new(Instant::now());
+            if self.cfg.game_audio {
+                follow.remaining = 2;
+            }
+            self.screen.follow = Some(follow)
         }
         self.request_picture()
     }
@@ -214,10 +222,13 @@ impl App {
         };
         let mode = self.screen.mode.effective(self.mode == Some(Mode::Live));
         self.busy = true;
-        let id = self.id();
+        let id = self.dispatch_id();
         let bus = self.bus.clone();
         let region = self.screen.region;
-        let limit = self.screen.capture_limit();
+        let mut limit = self.screen.capture_limit();
+        if self.cfg.economy && !self.screen.task_details {
+            limit = limit.min(960);
+        }
         let cached = self
             .screen
             .stream
@@ -304,6 +315,9 @@ impl App {
                 }
             }
             Update::Timing(summary) => self.screen.timing = Some(summary),
+            Update::Measured(age, prepare, model, bytes) => {
+                self.metrics.image(age, prepare, model, bytes)
+            }
             Update::Confirm(approval) => {
                 if !self.screen.connected
                     || !self.screen.mode.acts()
@@ -329,7 +343,10 @@ impl App {
                 self.screen.log.push(report)
             }
             Update::Complete => self.screen.follow = None,
-            Update::Finished(answer) => self.answer(answer),
+            Update::Finished(answer) => {
+                self.client_end("reported");
+                self.answer(answer)
+            }
         }
     }
 }

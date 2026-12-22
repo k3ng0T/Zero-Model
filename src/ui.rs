@@ -6,6 +6,7 @@ use crate::{
 use eframe::egui::*;
 mod screen;
 mod session;
+mod system;
 const BASE: Color32 = Color32::from_rgb(15, 19, 26);
 const PANEL: Color32 = Color32::from_rgb(26, 32, 43);
 const MINT: Color32 = Color32::from_rgb(112, 232, 202);
@@ -225,6 +226,7 @@ impl App {
         });
     }
     fn home(&mut self, ui: &mut Ui) {
+        self.client_panel(ui);
         if self.groq_missing && self.cfg.uses_groq() {
             ui.colored_label(
                 WARN,
@@ -318,13 +320,10 @@ impl App {
                     format!(
                         "Аудио  {:?}    ·    Чат  {}    ·    {}",
                         self.cfg.speech,
-                        match self.cfg.chat {
-                            Chat::Off => "выключен",
-                            Chat::Groq => "Groq",
-                            Chat::OpenRouter => "OpenRouter",
-                            Chat::Ollama => "Ollama",
-                            Chat::Local => "Local",
-                        },
+                        Chat::OPTIONS
+                            .iter()
+                            .find(|x| x.0 == self.cfg.chat)
+                            .map_or("выключен", |x| x.1),
                         if self.screen.connected {
                             "Экран подключён · Esc отключает"
                         } else {
@@ -549,10 +548,10 @@ impl App {
                 if !self.draft.speech.local() {
                     self.draft.speech = Speech::Whisper;
                 }
-                if matches!(self.draft.chat, Chat::Groq | Chat::OpenRouter) {
+                if self.draft.chat.cloud() {
                     self.draft.chat = Chat::Off;
                 }
-                if matches!(self.draft.vision_provider, Chat::Groq | Chat::OpenRouter) {
+                if self.draft.vision_provider.cloud() {
                     self.draft.vision_provider = Chat::Off;
                     self.draft.vision_model.clear();
                 }
@@ -583,14 +582,33 @@ impl App {
         if !self.message.is_empty() {
             ui.colored_label(WARN, &self.message);
         }
+        self.system_panel(ui);
         self.key_settings(ui);
         self.session_settings(ui);
+        if self.draft.chat == Chat::Qwen || self.draft.vision_provider == Chat::Qwen {
+            ui.label("Qwen · пространство Сингапура для чата, экрана и Live");
+            ui.add(
+                TextEdit::singleline(&mut self.draft.direct.workspace)
+                    .char_limit(63)
+                    .hint_text("ID пространства"),
+            );
+        }
         card(ui, |ui| {
             title(ui, "РАСПОЗНАВАНИЕ РЕЧИ");
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!self.draft.offline, |ui| {
                     ui.selectable_value(&mut self.draft.speech, Speech::Groq, "Groq");
                     ui.selectable_value(&mut self.draft.speech, Speech::OpenRouter, "OpenRouter");
+                    ui.selectable_value(
+                        &mut self.draft.speech,
+                        Speech::OpenAI,
+                        "OpenAI · эксперимент",
+                    );
+                    ui.selectable_value(
+                        &mut self.draft.speech,
+                        Speech::Gemini,
+                        "Gemini · эксперимент",
+                    );
                 });
                 ui.selectable_value(
                     &mut self.draft.speech,
@@ -598,10 +616,15 @@ impl App {
                     "Whisper · локально",
                 );
                 ui.selectable_value(&mut self.draft.speech, Speech::Ollama, "Ollama · локально");
+                ui.selectable_value(
+                    &mut self.draft.speech,
+                    Speech::Local,
+                    "Local STT · эксперимент",
+                );
             });
             if self.draft.speech == Speech::Whisper {
                 ui.checkbox(&mut self.draft.whisper_managed,"Запускать Whisper вместе с распознаванием")
-                    .on_hover_text("Zero Model сам запускает установленный whisper.cpp при первом запросе и освобождает память после 3 минут простоя. Снимите флажок для своего сервера.");
+                    .on_hover_text("Zero Model сам запускает установленный whisper.cpp при первом запросе и освобождает память при простое. Срок зависит от профиля нагрузки. Снимите флажок для своего сервера.");
             }
             if self.draft.speech == Speech::Whisper && self.draft.whisper_managed {
                 ui.label("Whisper Large V3 Turbo · Q5 · русский и английский");
@@ -611,12 +634,18 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Модель");
                     ui.text_edit_singleline(match self.draft.speech {
+                        Speech::Local => &mut self.draft.local_api_stt,
+                        Speech::OpenAI => &mut self.draft.openai_stt,
+                        Speech::Gemini => &mut self.draft.gemini_stt,
                         Speech::Groq => &mut self.draft.groq_stt,
                         Speech::OpenRouter => &mut self.draft.router_stt,
                         Speech::Whisper => &mut self.draft.local_stt,
                         Speech::Ollama => &mut self.draft.ollama_stt,
                     });
-                    if self.draft.speech == Speech::Whisper {
+                    if self.draft.speech == Speech::Local {
+                        ui.label("Порт");
+                        ui.add(DragValue::new(&mut self.draft.local_port).range(1..=65535));
+                    } else if self.draft.speech == Speech::Whisper {
                         ui.label("Порт");
                         ui.add(DragValue::new(&mut self.draft.whisper_port).range(1..=65535));
                     } else if self.draft.speech == Speech::Ollama {
@@ -642,7 +671,12 @@ impl App {
                 if !self.message.is_empty() && !self.recording && self.voice.sample.is_none() {
                     hint(ui, &self.message);
                 }
+            } else if self.draft.speech == Speech::Local {
+                hint(ui,"Свой сервер на 127.0.0.1 с /v1/audio/transcriptions. Порт общий с Local для чата и экрана.");
             } else {
+                if self.draft.speech == Speech::Gemini {
+                    hint(ui,"Генеративная расшифровка может изменить текст. Планы команд требуют проверки.");
+                }
                 self.draft.wake = false;
                 self.draft.partials = false;
                 hint(ui, "Запись отправляется выбранному сервису распознавания.");
@@ -691,7 +725,7 @@ impl App {
                     self.refresh_devices()
                 }
             });
-            if self.draft.speech != Speech::OpenRouter {
+            if !matches!(self.draft.speech, Speech::OpenRouter | Speech::Gemini) {
                 ui.add(
                     TextEdit::singleline(&mut self.draft.dictionary)
                         .hint_text("Словарь для распознавания · Kinny, Groq, Ollama")
@@ -751,8 +785,7 @@ impl App {
             hint(ui, "Обращение произносится отдельно. Дождитесь статуса «Слушаю одну фразу». При совпадении следующая реплика может уйти в облако. Сходство голосов не гарантирует, кто говорит.");
             ui.separator();
             title(ui, "ГОЛОС И НАГРУЗКА");
-            ui.checkbox(&mut self.draft.game_audio,"Экономить ресурсы во время игры")
-                .on_hover_text("Индикатор до 4 раз в секунду. Локальный предварительный текст раз в 4 с. В Live и «По имени» до 9 запросов распознавания Groq за минуту. Удержание клавиши не ограничено этим счётчиком.");
+            self.power_settings(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Пауза в конце фразы");
                 ui.add(
@@ -776,14 +809,8 @@ impl App {
             title(ui, "АССИСТЕНТ");
             let old = self.draft.chat;
             ui.horizontal_wrapped(|ui| {
-                for (kind, title) in [
-                    (Chat::Off, "Выкл."),
-                    (Chat::Groq, "Groq"),
-                    (Chat::OpenRouter, "OpenRouter"),
-                    (Chat::Ollama, "Ollama"),
-                    (Chat::Local, "Local · OpenAI API"),
-                ] {
-                    if !self.draft.offline || !matches!(kind, Chat::Groq | Chat::OpenRouter) {
+                for (kind, title) in [(Chat::Off, "Выкл.")].into_iter().chain(Chat::OPTIONS) {
+                    if !self.draft.offline || !kind.cloud() {
                         ui.selectable_value(&mut self.draft.chat, kind, title);
                     }
                 }
@@ -913,9 +940,12 @@ impl App {
             for (i, label, service) in [
                 (0, "Groq", Service::Groq),
                 (1, "OpenRouter", Service::OpenRouter),
-                (2, "OpenAI Live", Service::OpenAI),
-                (3, "Gemini Live", Service::Gemini),
-                (4, "Qwen Live", Service::Qwen),
+                (2, "OpenAI", Service::OpenAI),
+                (3, "Gemini", Service::Gemini),
+                (4, "Qwen", Service::Qwen),
+                (5, "Claude", Service::Anthropic),
+                (6, "Kimi", Service::Kimi),
+                (7, "Vercel", Service::Vercel),
             ] {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(label);

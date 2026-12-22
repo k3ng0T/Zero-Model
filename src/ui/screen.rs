@@ -8,14 +8,10 @@ impl App {
             hint(ui,"Для экрана нужна модель с поддержкой изображений. Можно выбрать её отдельно от обычного чата.");
             let old = self.draft.vision_provider;
             ui.horizontal_wrapped(|ui| {
-                for (provider, label) in [
-                    (Chat::Off, "Как в чате"),
-                    (Chat::Groq, "Groq"),
-                    (Chat::OpenRouter, "OpenRouter"),
-                    (Chat::Ollama, "Ollama"),
-                    (Chat::Local, "Local"),
-                ] {
-                    if !self.draft.offline || !matches!(provider, Chat::Groq | Chat::OpenRouter) {
+                for (provider, label) in
+                    [(Chat::Off, "Как в чате")].into_iter().chain(Chat::OPTIONS)
+                {
+                    if !self.draft.offline || !provider.cloud() {
                         ui.selectable_value(&mut self.draft.vision_provider, provider, label);
                     }
                 }
@@ -71,7 +67,11 @@ impl App {
                 }
             }
             let profile = self.draft.for_screen();
-            if profile.check_chat().is_ok() {
+            if let Err(e) = profile.check_image() {
+                if profile.chat != Chat::Off {
+                    ui.colored_label(WARN, e.to_string());
+                }
+            } else {
                 hint(ui,format!("Тест отправит цветные полосы в {:?} / {}. Запрос может быть платным. Снимков экрана не будет.",profile.chat,profile.chat_model()));
                 if ui
                     .add_enabled(!self.busy, Button::new("Проверить зрение"))
@@ -207,7 +207,10 @@ impl App {
                                 .on_hover_text("Для мелких подписей. Больше пикселей для обработки и передачи.");
                         });
                     } else {
-                        ui.checkbox(&mut self.screen.single,"Снимок только по запросу").on_hover_text("Останавливает фоновую съёмку. Каждая просьба открывает захват для одного кадра.");
+                        if self.cfg.economy {
+                            self.screen.single=true;
+                            hint(ui,"Экономия · только снимки по запросу, без потока");
+                        } else {ui.checkbox(&mut self.screen.single,"Снимок только по запросу").on_hover_text("Останавливает фоновую съёмку. Каждая просьба открывает захват для одного кадра.");}
                     }
                     let stream=!task && !self.screen.single;
                     if stream{
@@ -224,7 +227,7 @@ impl App {
                     if stream && window && matches!(self.screen.mode,ScreenMode::Ask|ScreenMode::Guide) && vision.chat!=Chat::Off{
                         ui.checkbox(&mut self.screen.continuous,"Разрешить автоанализ изменений после вопроса");
                         if self.screen.continuous{
-                            ui.colored_label(WARN,"До 6 дополнительных отправок за 2 минуты на вопрос, не чаще раза в 8 секунд. Возможны расходы API. Esc отключает экран.");
+                            ui.colored_label(WARN,if self.cfg.game_audio {"Игра · до двух дополнительных отправок за 2 минуты. Возможны расходы API."}else{"До 6 дополнительных отправок за 2 минуты на вопрос, не чаще раза в 8 секунд. Возможны расходы API. Esc отключает экран."});
                         }
                     }else{self.screen.continuous=false}
                     ui.horizontal_wrapped(|ui|{

@@ -106,6 +106,164 @@ async fn approval_without_a_current_marked_frame_is_discarded() {
         );
     }
 }
+#[tokio::test]
+async fn mcp_one_shot_command_requires_review_and_stop_revokes_it() {
+    use crate::bridge::{Access, Link, Work};
+    let mut a = app();
+    let link = Link::default();
+    a.attach_client(link.clone());
+    link.grant(Access::Commands);
+    let cmd = || Work::Plan("громкость 35".into());
+    link.queue("denied", cmd()).unwrap();
+    a.accept_client("denied");
+    assert!(!link.active() && a.pending_commands.is_none());
+    link.queue("once", cmd()).unwrap();
+    link.once(true);
+    a.accept_client("once");
+    assert!(link.running() && a.pending_commands.is_some() && !a.allow);
+    let id = a.id();
+    link.stop(false);
+    assert_ne!(a.id(), id);
+    assert_eq!(a.dispatch_id(), id);
+    a.bus.send(Event::Result(id, "old".into()));
+    a.events(&a.bus.ctx.clone());
+    assert!(!a.allow && a.pending_commands.is_none() && !link.active());
+    assert!(!a.status.contains("old"));
+    assert!(link.queue("no", cmd()).is_err());
+    link.grant(Access::Screen);
+    link.queue("noimage", Work::Observe).unwrap();
+    a.accept_client("noimage");
+    assert!(!link.active() && a.screen.displayed.is_none() && !a.busy);
+}
+#[tokio::test]
+async fn mcp_screen_task_never_enables_capture_or_escalates_live() {
+    use crate::bridge::{Access, Link, Work};
+    let mut a = app();
+    let l = Link::default();
+    a.attach_client(l.clone());
+    l.grant(Access::Screen);
+    l.queue("task", Work::Task("открой калькулятор".into()))
+        .unwrap();
+    a.accept_client("task");
+    assert!(!a.screen.connected && !a.busy && a.pending_commands.is_none());
+    simulated_live(&mut a, false);
+    l.queue("mode", Work::Mode(Access::Commands)).unwrap();
+    a.events(&a.bus.ctx.clone());
+    assert!(!l.active() && a.recording);
+    assert!(l.queue("act", Work::Plan("громкость 60".into())).is_err());
+}
+#[tokio::test]
+async fn adapters_use_the_expected_transport_and_no_implicit_tools() {
+    for provider in [
+        Chat::OpenAI,
+        Chat::Anthropic,
+        Chat::Gemini,
+        Chat::Vercel,
+        Chat::Qwen,
+        Chat::Kimi,
+    ] {
+        let mut a = app();
+        a.cfg.chat = provider;
+        a.cfg.offline = false;
+        a.cfg.direct.workspace = "test".into();
+        let (path,response)=match provider{
+            Chat::OpenAI=>("responses",concat!("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n","data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n").to_string()),
+            Chat::Anthropic=>("messages",concat!("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n","data: {\"type\":\"message_stop\"}\n\n").to_string()),
+            _=>("chat/completions",reply_sse("ok")),
+        };
+        let (port, server) = sequence(200, vec![response.clone(), response]);
+        a.api.groq_test_port = Some(port);
+        let result = a
+            .api
+            .reply(&a.cfg, "привет", &[], |_| {})
+            .await
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(result, "ok");
+        assert_eq!(
+            a.api
+                .look(&a.cfg, "test", "image", &[1, 2, 3], |_| {})
+                .await
+                .unwrap(),
+            "ok"
+        );
+        let reqs = server.join().unwrap();
+        for req in &reqs {
+            let body = String::from_utf8_lossy(req);
+            assert!(body.starts_with(&format!("POST /{path} ")));
+            assert!(!body.contains("\"tools\""));
+        }
+        let image = String::from_utf8_lossy(&reqs[1]);
+        assert!(image.contains("AQID"));
+        assert!(image.contains(match provider {
+            Chat::OpenAI => "input_image",
+            Chat::Anthropic => "media_type",
+            _ => "image_url",
+        }));
+    }
+}
+#[tokio::test]
+async fn extra_speech_profiles_send_audio_once_and_never_route_offline_to_cloud() {
+    for speech in [Speech::Gemini, Speech::OpenAI, Speech::Local] {
+        let mut a = app();
+        a.cfg.speech = speech;
+        let gemini = speech == Speech::Gemini;
+        let (port, server) = server(
+            200,
+            if gemini {
+                r#"{"choices":[{"message":{"content":"test"},"finish_reason":"stop"}]}"#
+            } else {
+                r#"{"text":"test"}"#
+            },
+        );
+        a.cfg.local_port = port;
+        a.api.groq_test_port = Some(port);
+        if !speech.local() {
+            assert!(a.api.transcribe(&a.cfg, &[0; 320]).await.is_err());
+            a.cfg.offline = false;
+        }
+        assert_eq!(a.api.transcribe(&a.cfg, &[0; 320]).await.unwrap(), "test");
+        let req = server.join().unwrap();
+        let data = String::from_utf8_lossy(&req);
+        assert!(data.contains(if gemini {
+            "input_audio"
+        } else {
+            "audio/transcriptions"
+        }));
+        if speech.local() {
+            assert!(!data.to_lowercase().contains("authorization:"))
+        }
+    }
+}
+#[tokio::test]
+async fn unload_checks_residency_before_sending_keep_alive_zero() {
+    let a = app();
+    let (port, server) = sequence(
+        200,
+        vec![
+            r#"{"models":[]}"#.into(),
+            r#"{"models":[{"name":"q:test"}]}"#.into(),
+            r#"{"done":true,"done_reason":"unload"}"#.into(),
+        ],
+    );
+    assert!(a.api.release_model(port, "q:cloud").await.is_err());
+    assert!(a
+        .api
+        .release_model(port, "q:test")
+        .await
+        .unwrap()
+        .contains("не загружена"));
+    assert!(a
+        .api
+        .release_model(port, "q:test")
+        .await
+        .unwrap()
+        .contains("подтвердила"));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(String::from_utf8_lossy(&requests[2]).contains("\"keep_alive\":0"));
+}
 fn simulated_live(a: &mut App, direct: bool) {
     a.mode = Some(Mode::Live);
     a.recording = true;
@@ -749,6 +907,35 @@ async fn timing_is_scoped_to_one_operation() {
 }
 
 #[tokio::test]
+async fn external_cancellation_stress_drops_old_input_and_keeps_history_bounded() {
+    use crate::bridge::{Access, Link, Work};
+    let mut a = app();
+    a.board.cards.push(crate::session::Card {
+        name: "test".into(),
+        ..Default::default()
+    });
+    let ctx = a.bus.ctx.clone();
+    for session in 0..8 {
+        let link = Link::default();
+        a.attach_client(link.clone());
+        for step in 0..900 {
+            let key = format!("op{session}_{step}");
+            let id = a.id();
+            link.grant(Access::Commands);
+            link.queue(&key, Work::Plan("громкость 35".into())).unwrap();
+            link.once(true);
+            a.accept_client(&key);
+            assert!(a.pending_commands.is_some());
+            link.stop(false);
+            a.bus.send(Event::Answer(id, "expired".into()));
+            a.events(&ctx);
+            a.switch_task(step % 2);
+            assert!(!link.active() && a.pending_commands.is_none() && !a.recording && !a.busy);
+            assert!(a.output.is_empty() && a.history.is_empty());
+        }
+    }
+}
+#[tokio::test]
 async fn failed_preview_and_probe_never_report_previous_duration() {
     let mut a = app();
     let old = Duration::from_secs(300);
@@ -769,6 +956,8 @@ async fn failed_preview_and_probe_never_report_previous_duration() {
     drain(&mut a).await;
     request.join().unwrap();
     assert!(a.message.contains("ключ"));
+    assert_eq!(a.metrics.errors, 2);
+    assert_eq!(a.metrics.total.percentiles().0, 0);
     assert!(a.elapsed().unwrap() < old);
     a.cancel();
     assert_eq!(a.elapsed(), None);
@@ -1265,7 +1454,7 @@ async fn invalid_groq_proposals_and_spoken_instructions_never_dispatch() {
         .is_err());
     assert!(a
         .api
-        .look(&a.cfg, "test", "test", &[0], |_| {})
+        .look(&a.cfg.for_screen(), "test", "test", &[0], |_| {})
         .await
         .is_err());
     a.input = "Переведи фразу".into();

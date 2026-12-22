@@ -22,7 +22,28 @@ use windows::{
 };
 
 pub const MODEL: &str = "ggml-large-v3-turbo-q5_0";
-const IDLE: Duration = Duration::from_secs(180);
+pub fn idle(profile: crate::config::Power) -> Duration {
+    use crate::config::Power;
+    Duration::from_secs(match profile {
+        Power::Balance => 180,
+        Power::Game => 30,
+        Power::Economy => 10,
+    })
+}
+/// An in-flight transcription owns a lease even if it outlasts the idle timer.
+pub struct Lease {
+    pub url: String,
+    _active: Arc<()>,
+}
+impl Server {
+    fn lease(&mut self) -> Lease {
+        self.last_request = Instant::now();
+        Lease {
+            url: format!("{}/inference", self.base),
+            _active: self.active.clone(),
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Manager(Arc<Mutex<Option<Server>>>);
@@ -34,6 +55,8 @@ struct Server {
     base: String,
     cpu: bool,
     last_request: Instant,
+    active: Arc<()>,
+    idle: Duration,
 }
 
 fn own_process(child: &Child) -> Result<OwnedHandle> {
@@ -103,6 +126,8 @@ impl Server {
             base: format!("http://127.0.0.1:{port}{path}"),
             cpu,
             last_request: Instant::now(),
+            active: Arc::new(()),
+            idle: Duration::ZERO,
         })
     }
 
@@ -132,24 +157,30 @@ impl Server {
 }
 
 impl Manager {
-    pub async fn endpoint(&self, client: &Client, cpu: bool) -> Result<String> {
+    pub async fn endpoint(
+        &self,
+        client: &Client,
+        cpu: bool,
+        profile: crate::config::Power,
+    ) -> Result<Lease> {
+        let idle = idle(profile);
         let mut slot = self.0.lock().await;
         if let Some(s) = slot.as_mut() {
             if s.cpu == cpu && s.child.try_wait()?.is_none() {
-                s.last_request = Instant::now();
-                return Ok(format!("{}/inference", s.base));
+                s.idle = idle;
+                return Ok(s.lease());
             }
         }
         *slot = None;
         let mut server = Server::spawn(cpu)?;
         server.ready(client).await?;
-        server.last_request = Instant::now();
-        let url = format!("{}/inference", server.base);
+        server.idle = idle;
+        let lease = server.lease();
         let pid = server.child.id();
         *slot = Some(server);
         let weak = Arc::downgrade(&self.0);
         tokio::spawn(async move {
-            let mut delay = IDLE;
+            let mut delay = idle;
             loop {
                 tokio::time::sleep(delay).await;
                 let Some(manager) = weak.upgrade() else {
@@ -159,13 +190,17 @@ impl Manager {
                 let Some(current) = slot.as_ref().filter(|s| s.child.id() == pid) else {
                     return;
                 };
-                delay = IDLE.saturating_sub(current.last_request.elapsed());
+                delay = if Arc::strong_count(&current.active) > 1 {
+                    current.idle
+                } else {
+                    current.idle.saturating_sub(current.last_request.elapsed())
+                };
                 if delay.is_zero() {
                     *slot = None;
                     return;
                 }
             }
         });
-        Ok(url)
+        Ok(lease)
     }
 }

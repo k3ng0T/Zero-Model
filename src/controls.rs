@@ -18,6 +18,8 @@ use windows::{
 };
 
 mod drive;
+#[cfg(test)]
+mod window_tests;
 pub use drive::{Grant, Watch};
 #[derive(Debug)]
 pub enum Outcome {
@@ -134,6 +136,7 @@ fn find_element(
     uia: &IUIAutomation,
     source: &Source,
     name: &str,
+    field: bool,
 ) -> Result<(IUIAutomationElement, RECT, RECT, String)> {
     source.validate()?;
     let Source::Window { handle, pid, .. } = source else {
@@ -149,6 +152,17 @@ fn find_element(
             &VARIANT::from(name),
             PropertyConditionFlags_IgnoreCase,
         )?;
+        // A native EDIT often shares its accessible name with its STATIC label.
+        // Match all edit controls before checking protection, enabled state or visibility.
+        let condition = if field {
+            let edit = uia.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_EditControlTypeId.0),
+            )?;
+            uia.CreateAndCondition(&condition, &edit)?
+        } else {
+            condition
+        };
         let matches = root.FindAll(TreeScope_Descendants, &condition)?;
         if matches.Length()? == 0 {
             return Err(Missing.into());
@@ -197,6 +211,9 @@ fn find_element(
 pub(crate) fn automation() -> Result<IUIAutomation> {
     unsafe {
         let uia: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        // The UIA client otherwise focuses controls before Toggle/Select/Invoke.
+        // Only Drive is allowed to request focus, explicitly after approval.
+        uia.SetAutoSetFocus(false)?;
         uia.SetConnectionTimeout(750)?;
         uia.SetTransactionTimeout(1200)?;
         Ok(uia.cast()?)
@@ -205,7 +222,7 @@ pub(crate) fn automation() -> Result<IUIAutomation> {
 pub fn marker(source: &Source, name: &str) -> Result<(RECT, i32)> {
     let _com = Com::init()?;
     let uia = automation()?;
-    let (element, bounds, _, _) = find_element(&uia, source, name)?;
+    let (element, bounds, _, _) = find_element(&uia, source, name, false)?;
     let role = unsafe { element.CurrentControlType()? };
     Ok((bounds, role.0))
 }
@@ -216,7 +233,8 @@ fn locate(
     mode: crate::vision::Mode,
 ) -> Result<Control> {
     let name = step.target().context("Нет имени элемента")?;
-    let (element, bounds, rect, title) = find_element(uia, source, name)?;
+    let (element, bounds, rect, title) =
+        find_element(uia, source, name, matches!(step, Step::Fill { .. }))?;
     unsafe {
         ensure!(
             !sensitive(&element.CurrentAutomationId()?.to_string()),
@@ -312,6 +330,31 @@ fn verify(step: &Step, current: &Control, job: &Job, watch: &Option<Watch>) -> R
         std::thread::sleep(Duration::from_millis(65))
     }
 }
+// The classic Win32 button provider can asynchronously focus its window
+// even when UIA AutoSetFocus is disabled. Avoid invoking it from the background.
+fn check_background_target(step: &Step, element: &IUIAutomationElement) -> Result<()> {
+    if matches!(
+        step,
+        Step::Press { .. } | Step::Toggle { .. } | Step::Select { .. }
+    ) {
+        unsafe {
+            let native = element.CurrentNativeWindowHandle()?;
+            if !native.is_invalid() {
+                let mut class = [0u16; 128];
+                let len =
+                    windows::Win32::UI::WindowsAndMessaging::GetClassNameW(native, &mut class);
+                ensure!(len > 0, "Не удалось проверить класс кнопки");
+                ensure!(
+                    !String::from_utf16_lossy(&class[..len as usize])
+                        .eq_ignore_ascii_case("button"),
+                    "Этот элемент Windows может забрать фокус. Нажмите вручную или выберите Drive."
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn background(
     step: &Step,
     el: &IUIAutomationElement,
@@ -385,6 +428,9 @@ pub fn review(source: &Source, step: Step, job: &Job, frame: &Frame) -> Result<O
         frame.caption.as_ref() == Some(&original.title),
         "Окно изменилось. Повторите запрос."
     );
+    if job.mode == crate::vision::Mode::Background {
+        check_background_target(&step, &original.element)?;
+    }
     let b = original.bounds;
     let w = original.window;
     let center = |lo: i32, hi: i32, start: i32, end: i32| {
@@ -482,6 +528,7 @@ pub fn review(source: &Source, step: Step, job: &Job, frame: &Frame) -> Result<O
     let watch = if let Some(w) = watch {
         Some(drive::dispatch(&uia, &current, &step, w, check)?)
     } else {
+        check_background_target(&step, &current.element)?;
         background(&step, &current.element, check)
             .context("Фоновая операция прервана. Проверьте результат вручную, повтора не будет.")?;
         None

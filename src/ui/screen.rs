@@ -191,7 +191,7 @@ impl App {
                         ui.selectable_value(&mut self.screen.mode,ScreenMode::Guide,"Подсказки").on_hover_text("Находит названный элемент в выбранном окне. Подсвечивает без кликов.");
                         ui.selectable_value(&mut self.screen.mode,ScreenMode::DryRun,"Только план").on_hover_text("До восьми шагов текстом. Управление Windows выключено.");
                         if window && self.screen.region.is_none(){
-                            ui.selectable_value(&mut self.screen.mode,ScreenMode::Background,"Фон · Background").on_hover_text("Поручение через UI Automation без перемещения мыши и принудительного фокуса. Каждый шаг нужно подтвердить.");
+                            ui.selectable_value(&mut self.screen.mode,ScreenMode::Background,"Фон · Background").on_hover_text("Каждый шаг через UI Automation требует разрешения. Классические кнопки и флажки Windows могут забирать фокус. Для них выберите Drive или нажмите сами.");
                             ui.selectable_value(&mut self.screen.mode,ScreenMode::Drive,"Управление · Drive").on_hover_text("Клик или ввод в проверенный элемент. После разрешения шага не трогайте мышь и клавиши. Esc отменяет поручение.");
                         }
                     });

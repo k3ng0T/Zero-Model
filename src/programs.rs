@@ -259,36 +259,45 @@ impl Catalog {
     ) -> Result<String> {
         let (selected, item) = self.selected(query, choices)?;
         match (&selected.source, item) {
-            (Source::Windows(_), Some(item)) => unsafe {
-                let pidl = SHGetIDListFromObject(item)?;
-                let mut info = SHELLEXECUTEINFOW {
-                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                    fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-                    lpIDList: pidl.cast(),
-                    nShow: SW_SHOWNORMAL.0,
-                    ..Default::default()
-                };
-                let result = if cancelled() {
-                    None
-                } else {
-                    Some(ShellExecuteExW(&mut info))
-                };
-                CoTaskMemFree(Some(pidl.cast()));
-                result
-                    .context("Отменено")?
-                    .context("Windows не приняла запуск приложения")?;
-            },
+            (Source::Windows(_), Some(item)) => {
+                crate::launch::run(&selected.name, cancelled, || unsafe {
+                    let pidl = SHGetIDListFromObject(item)?;
+                    let mut info = SHELLEXECUTEINFOW {
+                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                        fMask: SEE_MASK_INVOKEIDLIST
+                            | SEE_MASK_NOASYNC
+                            | SEE_MASK_FLAG_NO_UI
+                            | SEE_MASK_NOCLOSEPROCESS,
+                        lpIDList: pidl.cast(),
+                        nShow: SW_SHOWNORMAL.0,
+                        ..Default::default()
+                    };
+                    let result = if cancelled() {
+                        None
+                    } else {
+                        Some(ShellExecuteExW(&mut info))
+                    };
+                    CoTaskMemFree(Some(pidl.cast()));
+                    result
+                        .context("Отменено")?
+                        .context("Windows не приняла запуск приложения")?;
+                    Ok(info.hProcess)
+                })
+            }
             (Source::Link(path, ..), None) => {
                 ensure!(
                     link_source(path.clone()).as_ref() == Some(&selected.source),
                     "Ярлык изменился. Повторите команду."
                 );
                 ensure!(!cancelled(), "Отменено");
-                crate::desktop::launch(path.to_str().context("Некорректный путь ярлыка")?)?;
+                crate::launch::open(
+                    &selected.name,
+                    path.to_str().context("Некорректный путь ярлыка")?,
+                    cancelled,
+                )
             }
             _ => bail!("Не удалось проверить выбранное приложение"),
         }
-        Ok(format!("Запрос передан Windows · {}", selected.name))
     }
 }
 

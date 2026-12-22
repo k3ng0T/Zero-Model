@@ -131,21 +131,23 @@ pub(crate) fn identity(hwnd: HWND) -> Result<(u32, u64)> {
             "Не удалось определить внешнее окно"
         );
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let mut created = FILETIME::default();
-        let times = GetProcessTimes(
+        let created = created_at(handle);
+        let _ = CloseHandle(handle);
+        Ok((pid, created?))
+    }
+}
+pub(crate) fn created_at(handle: HANDLE) -> Result<u64> {
+    let mut created = FILETIME::default();
+    unsafe {
+        GetProcessTimes(
             handle,
             &mut created,
             &mut FILETIME::default(),
             &mut FILETIME::default(),
             &mut FILETIME::default(),
-        );
-        let _ = CloseHandle(handle);
-        times?;
-        Ok((
-            pid,
-            ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64,
-        ))
+        )?
     }
+    Ok(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
 }
 fn monitor(handle: HMONITOR) -> Option<RECT> {
     let mut info = MONITORINFO {
@@ -644,6 +646,35 @@ pub fn fixture(index: u8) -> Arc<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_game_capture_shrinks_pixels_but_keeps_window_coordinates() {
+        use crate::vision::{Mode, Screen};
+        let raw = [40, 80, 120, 255].repeat(1920 * 1080);
+        for mode in [Mode::Background, Mode::Drive] {
+            let mut screen = Screen {
+                mode,
+                ..Default::default()
+            };
+            assert!(screen.stream.is_none());
+            let p = pixels(&raw, 1920 * 4, 1920, 1080, screen.capture_limit()).unwrap();
+            let frame = Arc::new(Frame {
+                jpeg: vec![],
+                time: Instant::now(),
+                preview: Arc::new(p),
+                caption: None,
+                region: Region::full([1920, 1080]),
+            });
+            let image = frame.encoded().unwrap();
+            assert_eq!(image.preview.size, [960, 540]);
+            assert_eq!(image.region.edges, [0, 0, 1920, 1080]);
+            assert_eq!(image::load_from_memory(&image.jpeg).unwrap().width(), 960);
+            screen.task_details = true;
+            let large = pixels(&raw, 1920 * 4, 1920, 1080, screen.capture_limit()).unwrap();
+            assert_eq!(large.size, [1600, 900]);
+            assert_eq!(image.preview.pixels.len() * 100, large.pixels.len() * 36);
+        }
+        assert_eq!(Screen::default().capture_limit(), 1600);
+    }
     #[test]
     fn crop_is_bounded_and_fails_closed_on_resize() {
         let full = Region::full([1920, 1080]);

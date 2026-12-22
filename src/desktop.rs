@@ -28,7 +28,7 @@ fn modifiers() -> bool {
         .into_iter()
         .any(down)
 }
-fn executable(hwnd: isize) -> Result<String> {
+pub(super) fn executable(hwnd: isize) -> Result<String> {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
@@ -50,7 +50,7 @@ fn executable(hwnd: isize) -> Result<String> {
             .to_lowercase())
     }
 }
-fn event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+pub(super) fn event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -63,7 +63,7 @@ fn event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         },
     }
 }
-fn send(events: &[INPUT]) -> Result<()> {
+pub(super) fn send(events: &[INPUT]) -> Result<()> {
     let accepted = unsafe { SendInput(events, size_of::<INPUT>() as i32) } as usize;
     if accepted != events.len() {
         for e in events[..accepted]
@@ -487,7 +487,7 @@ pub fn execute(
                 "Explorer" => root.join("explorer.exe"),
                 _ => bail!("Приложение должно пройти проверку каталога Windows"),
             };
-            launch(&path.to_string_lossy())?
+            return crate::launch::open(name, &path.to_string_lossy(), &cancelled);
         }
         Action::FindApp(_) => bail!("Приложение не выбрано"),
         Action::Settings(page) => launch(&format!("ms-settings:{page}"))?,

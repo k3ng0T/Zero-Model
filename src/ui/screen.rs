@@ -120,7 +120,8 @@ impl App {
                         ScreenMode::Ask=>"Спросите «Что происходит в игре?»",
                         ScreenMode::Guide=>"Следуйте за меткой. Управление остаётся у вас.",
                         ScreenMode::DryRun=>"Только план. Кинни опишет шаги, вы решаете, что делать.",
-                        ScreenMode::Task=>"До восьми шагов с отдельными подтверждениями. В Live доступны только подсказки.",
+                        ScreenMode::Background=>"Фон · до 8 шагов через Windows без системного ввода. Подтвердите каждый шаг здесь. В Live только подсказки.",
+                        ScreenMode::Drive=>"Drive · после подтверждения Кинни переключится в выбранное окно для клика или ввода. Двигайте мышью или нажмите Esc для остановки. В Live только подсказки.",
                     });
                     if self.screen.continuous {
                         let note = match &self.screen.follow {
@@ -190,11 +191,22 @@ impl App {
                         ui.selectable_value(&mut self.screen.mode,ScreenMode::Guide,"Подсказки").on_hover_text("Находит названный элемент в выбранном окне. Подсвечивает без кликов.");
                         ui.selectable_value(&mut self.screen.mode,ScreenMode::DryRun,"Только план").on_hover_text("До восьми шагов текстом. Управление Windows выключено.");
                         if window && self.screen.region.is_none(){
-                            ui.selectable_value(&mut self.screen.mode,ScreenMode::Task,"Поручение").on_hover_text("Один снимок на шаг. Каждое действие требует подтверждения.");
+                            ui.selectable_value(&mut self.screen.mode,ScreenMode::Background,"Фон · Background").on_hover_text("Поручение через UI Automation без перемещения мыши и принудительного фокуса. Каждый шаг нужно подтвердить.");
+                            ui.selectable_value(&mut self.screen.mode,ScreenMode::Drive,"Управление · Drive").on_hover_text("Клик или ввод в проверенный элемент. После разрешения шага не трогайте мышь и клавиши. Esc отменяет поручение.");
                         }
                     });
-                    let task=self.screen.mode==ScreenMode::Task;
-                    if !task{
+                    let task=self.screen.mode.acts();
+                    if self.screen.mode==ScreenMode::Drive{
+                        ui.colored_label(WARN,"Drive переключает активное окно и использует мышь или клавиатуру. Каждый шаг требует отдельного разрешения. Для игры выбирайте «Фон».");
+                    }
+                    if task {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.screen.task_details, false, "Игра · 960 px")
+                                .on_hover_text("Уменьшенный снимок только на шаг поручения. Положение элементов проверяется в исходном окне.");
+                            ui.selectable_value(&mut self.screen.task_details, true, "Детали · 1600 px")
+                                .on_hover_text("Для мелких подписей. Больше пикселей для обработки и передачи.");
+                        });
+                    } else {
                         ui.checkbox(&mut self.screen.single,"Снимок только по запросу").on_hover_text("Останавливает фоновую съёмку. Каждая просьба открывает захват для одного кадра.");
                     }
                     let stream=!task && !self.screen.single;
@@ -207,7 +219,7 @@ impl App {
                     if vision.chat==Chat::Off{hint(ui,"Для вопросов выберите модель в «Настройки → Зрение».");}
                     else {
                         ui.colored_label(WARN,format!("Получатель кадров и вопросов — {destination}"));
-                        hint(ui,"Передаётся изображение с вопросом или фразой Live, в поручениях — после каждого действия. Спрячьте личные данные. Диктовка отключает экран.");
+                        hint(ui,"Передаётся изображение с вопросом или фразой Live, в поручениях — после действий и при изменении цели. Спрячьте личные данные. Диктовка отключает экран.");
                     }
                     if stream && window && matches!(self.screen.mode,ScreenMode::Ask|ScreenMode::Guide) && vision.chat!=Chat::Off{
                         ui.checkbox(&mut self.screen.continuous,"Разрешить автоанализ изменений после вопроса");
@@ -284,7 +296,7 @@ impl App {
                                     match frame.region.cut(coord(start), coord(end)) {
                                         Ok(area) => {
                                             self.screen.region = Some(area);
-                                            if self.screen.mode == ScreenMode::Task {
+                                            if self.screen.mode.acts() {
                                                 self.screen.mode = ScreenMode::Guide
                                             }
                                             self.preview_source()
@@ -310,14 +322,42 @@ impl App {
             }
             if let Some(approval) = &self.screen.pending {
                 let label = ui.colored_label(WARN, &approval.description);
+                if let Some(time) = self.screen.submitted {
+                    let remaining = crate::vision::APPROVAL_LIFETIME.saturating_sub(time.elapsed());
+                    if remaining.is_zero() {
+                        hint(ui, "Срок подтверждения истёк");
+                        return;
+                    }
+                    hint(
+                        ui,
+                        format!(
+                            "На подтверждение осталось {} с",
+                            remaining.as_millis().div_ceil(1000)
+                        ),
+                    );
+                    ui.ctx()
+                        .request_repaint_after(remaining.min(std::time::Duration::from_secs(1)));
+                }
                 if std::mem::take(&mut self.screen.scroll_to_approval) {
                     label.scroll_to_me(Some(Align::Center));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if main_button(ui, "Разрешить один раз").clicked() {
                         if let Some(prompt) = self.screen.pending.take() {
-                            let _ = prompt.accept.send(());
-                            self.status = "Проверяю цель".into();
+                            match crate::controls::Grant::new(self.screen.mode) {
+                                Ok(grant) => {
+                                    self.status = if prompt.accept.send(grant).is_ok() {
+                                        "Проверяю цель"
+                                    } else {
+                                        "Подтверждение истекло"
+                                    }
+                                    .into()
+                                }
+                                Err(e) => {
+                                    self.cancel();
+                                    self.status = e.to_string()
+                                }
+                            }
                         }
                     }
                     if ui.button("Отмена").clicked() {

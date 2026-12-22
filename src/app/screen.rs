@@ -57,7 +57,7 @@ impl App {
             return;
         };
         let mode = self.screen.mode;
-        let stream = !send || (!self.screen.single && mode != vision::Mode::Task);
+        let stream = !send || (!self.screen.single && !mode.acts());
         let follow = send
             && stream
             && source.is_window()
@@ -69,7 +69,7 @@ impl App {
                 self.finish(&e.to_string());
                 return;
             }
-            if mode == vision::Mode::Task && (!source.is_window() || self.screen.region.is_some()) {
+            if mode.acts() && (!source.is_window() || self.screen.region.is_some()) {
                 self.finish("Для поручения выберите целое окно");
                 return;
             }
@@ -212,20 +212,12 @@ impl App {
             self.finish("Выберите окно");
             return;
         };
-        let mode = if self.mode == Some(Mode::Live) && self.screen.mode == vision::Mode::Task {
-            vision::Mode::Guide
-        } else {
-            self.screen.mode
-        };
+        let mode = self.screen.mode.effective(self.mode == Some(Mode::Live));
         self.busy = true;
         let id = self.id();
         let bus = self.bus.clone();
         let region = self.screen.region;
-        let limit = self
-            .screen
-            .stream
-            .as_ref()
-            .map_or(1600, capture::Stream::limit);
+        let limit = self.screen.capture_limit();
         let cached = self
             .screen
             .stream
@@ -299,8 +291,7 @@ impl App {
             Update::Locate(name) => {
                 if self.screen.connected
                     && (self.screen.mode == vision::Mode::Guide
-                        || (self.mode == Some(Mode::Live)
-                            && self.screen.mode == vision::Mode::Task))
+                        || (self.mode == Some(Mode::Live) && self.screen.mode.acts()))
                 {
                     if let Some(source) = self.screen.selected.clone() {
                         self.screen.guide =
@@ -311,7 +302,9 @@ impl App {
             Update::Timing(summary) => self.screen.timing = Some(summary),
             Update::Confirm(approval) => {
                 if !self.screen.connected
-                    || self.screen.mode != vision::Mode::Task
+                    || !self.screen.mode.acts()
+                    || !self.screen.point_is_current()
+                    || self.screen.point.is_none()
                     || self.mode == Some(Mode::Live)
                     || self.screen.stream.is_some()
                     || self.screen.region.is_some()
@@ -321,8 +314,10 @@ impl App {
                 self.screen.pending = Some(approval);
                 self.screen.scroll_to_approval = true;
                 self.status = "Подтвердите один шаг в Zero Model".into();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                if self.screen.mode == vision::Mode::Drive {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
             }
             Update::Status(status) => self.status = status,
             Update::Step(report) => self.screen.log.push(report),

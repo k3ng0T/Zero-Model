@@ -67,7 +67,7 @@ pub fn run(bus: Bus) -> Result<()> {
         for (a, b) in tray
             .szTip
             .iter_mut()
-            .zip("Zero Model · открыть окно".encode_utf16())
+            .zip("Zero Model · слева открыть, справа остановить".encode_utf16())
         {
             *a = b
         }
@@ -140,11 +140,8 @@ pub fn run(bus: Bus) -> Result<()> {
                         let _ = KillTimer(window, 1);
                     }
                 }
-                TRAY if matches!(
-                    msg.lParam.0 as u32,
-                    WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK
-                ) =>
-                {
+                TRAY if msg.lParam.0 as u32 == WM_RBUTTONUP => bus.send(Event::Cancel),
+                TRAY if matches!(msg.lParam.0 as u32, WM_LBUTTONUP | WM_LBUTTONDBLCLK) => {
                     bus.send(Event::Show)
                 }
                 _ => {

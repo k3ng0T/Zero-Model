@@ -878,7 +878,9 @@ impl App {
                     self.finish(&t)
                 }
                 Event::Error(id, e) if self.id() == id => {
+                    let steps = std::mem::take(&mut self.screen.log);
                     self.screen.disconnect();
+                    self.screen.log = steps;
                     if self.config_open {
                         self.message = e.clone();
                         self.recording = false;

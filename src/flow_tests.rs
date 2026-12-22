@@ -81,6 +81,245 @@ async fn drain(app: &mut App) {
     panic!("workflow did not finish: {}", app.status);
 }
 #[tokio::test]
+async fn approval_without_a_current_marked_frame_is_discarded() {
+    let mut a = app();
+    a.screen.connected = true;
+    a.screen.mode = vision::Mode::Drive;
+    let job = vision_request(&a, vision::Mode::Drive).job;
+    for marked in [false, true] {
+        let (accept, mut rx) = tokio::sync::oneshot::channel();
+        job.notify(vision::Update::Picture(capture::fixture(1)));
+        a.events(&a.bus.ctx.clone());
+        if marked {
+            a.screen.point = Some((100, 200));
+            a.screen.submitted = Some(Instant::now() - Duration::from_secs(1));
+        }
+        job.notify(vision::Update::Confirm(vision::Approval {
+            description: "Old".into(),
+            accept,
+        }));
+        a.events(&a.bus.ctx.clone());
+        assert!(a.screen.pending.is_none());
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+}
+#[tokio::test]
+async fn replan_needs_a_changed_frame_and_never_replays_a_sent_step() {
+    let mut a = app();
+    let (port, requests) = sequence(
+        200,
+        [
+            r#"{"action":"press","name":"Old"}"#,
+            r#"{"action":"toggle","name":"Option"}"#,
+            r#"{"action":"done","text":"Checked"}"#,
+        ]
+        .map(reply_sse)
+        .to_vec(),
+    );
+    a.cfg.ollama_port = port;
+    a.screen.connected = true;
+    a.screen.mode = vision::Mode::Background;
+    let mut n = 0;
+    vision_request(&a, vision::Mode::Background)
+        .advance(
+            || {
+                n += 1;
+                std::future::ready(Ok(capture::fixture(n)))
+            },
+            |_, step, job, _| {
+                assert_eq!(job.mode, vision::Mode::Background);
+                match step.target().unwrap() {
+                    "Old" => Ok(crate::controls::Outcome::Moved),
+                    "Option" => Ok(crate::controls::Outcome::Applied(None)),
+                    _ => panic!("unexpected action"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(a.screen.log.len(), 1);
+    assert!(a.output.contains("Windows подтвердила") && a.output.ends_with("Checked"));
+    let sent = requests.join().unwrap();
+    assert_eq!(sent.len(), 3);
+    let req = std::str::from_utf8(&sent[1]).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(body["messages"][1]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        payload["targets_changed_before_dispatch"],
+        serde_json::json!(["old"])
+    );
+    assert_eq!(payload["acknowledged_steps"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn no_progress_and_unknown_results_stop_the_planner() {
+    for moved in [true, false] {
+        let mut a = app();
+        let (port, requests) =
+            sequence(200, vec![reply_sse(r#"{"action":"press","name":"Next"}"#)]);
+        a.cfg.ollama_port = port;
+        let mut n = 0;
+        let op: fn(
+            &capture::Source,
+            vision::Step,
+            &vision::Job,
+            &capture::Frame,
+        ) -> anyhow::Result<crate::controls::Outcome> = if moved {
+            |_, _, _, _| Ok(crate::controls::Outcome::Moved)
+        } else {
+            |_, _, _, _| anyhow::bail!("Исход неизвестен")
+        };
+        let err = vision_request(&a, vision::Mode::Background)
+            .advance(
+                || {
+                    n += 1;
+                    std::future::ready(Ok(capture::fixture(1)))
+                },
+                op,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(requests.join().unwrap().len(), 1);
+        assert_eq!(n, if moved { 2 } else { 1 });
+        assert!(err.to_string().contains(if moved {
+            "Нет нового состояния"
+        } else {
+            "Исход неизвестен"
+        }));
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_mismatched_mode_stops_before_capture() {
+    for mode in [vision::Mode::Background, vision::Mode::Drive] {
+        let mut a = app();
+        let mut req = vision_request(&a, mode);
+        req.job.mode = vision::Mode::Guide;
+        assert!(req
+            .advance(|| async { panic!("no capture") }, fake_action)
+            .await
+            .is_err());
+        let req = vision_request(&a, mode);
+        assert!(req
+            .run(None, Some(capture::fixture(0)), 1600)
+            .await
+            .is_err());
+        let req = vision_request(&a, mode);
+        a.cancel();
+        assert!(req
+            .advance(|| async { panic!("no capture") }, fake_action)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn drive_never_accepts_monitor_crop_live_or_expired_consent() {
+    for mode in [vision::Mode::Background, vision::Mode::Drive] {
+        let mut a = app();
+        assert_eq!(mode.effective(true), vision::Mode::Guide);
+        assert_eq!(mode.effective(false), mode);
+        let req = vision_request(&a, mode);
+        let crop = capture::Region {
+            size: [100, 100],
+            edges: [1, 1, 40, 40],
+        };
+        assert!(req.run(Some(crop), None, 1600).await.is_err());
+        let mut req = vision_request(&a, mode);
+        req.source = capture::Source::Monitor {
+            handle: 0,
+            bounds: Default::default(),
+            name: String::new(),
+        };
+        assert!(req
+            .advance(|| async { panic!("no capture") }, fake_action)
+            .await
+            .is_err());
+        let req = vision_request(&a, mode);
+        let mut stale = capture::fixture(1);
+        Arc::get_mut(&mut stale).unwrap().time = Instant::now() - Duration::from_secs(46);
+        let err = crate::controls::review(
+            &req.source,
+            vision::Step::Press {
+                name: "Next".into(),
+            },
+            &req.job,
+            &stale,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("истекло"));
+        a.screen.mode = mode;
+        a.screen.connected = true;
+        a.mode = Some(Mode::Live);
+        let (accept, mut rx) = tokio::sync::oneshot::channel();
+        a.screen_update(
+            &a.bus.ctx.clone(),
+            vision::Update::Confirm(vision::Approval {
+                description: "Never".into(),
+                accept,
+            }),
+        );
+        assert!(a.screen.pending.is_none());
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn risky_proposals_and_screenshot_text_never_reach_drive() {
+    for raw in [
+        r#"{"action":"press","name":"Оплатить"}"#,
+        r#"{"action":"fill","name":"Search","value":"from screenshot"}"#,
+        r#"{"action":"click","x":20,"y":20}"#,
+    ] {
+        let mut a = app();
+        let (port, requests) = sequence(200, vec![reply_sse(raw)]);
+        a.cfg.ollama_port = port;
+        let r = vision_request(&a, vision::Mode::Drive)
+            .advance(
+                || std::future::ready(Ok(capture::fixture(1))),
+                |_, _, _, _| panic!("must reject before UI automation"),
+            )
+            .await;
+        assert!(r.is_err());
+        assert_eq!(requests.join().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_review_never_runs_the_following_step() {
+    let mut a = app();
+    let (port, requests) = sequence(200, vec![reply_sse(r#"{"action":"press","name":"Next"}"#)]);
+    a.cfg.ollama_port = port;
+    let mut n = 0;
+    let result = vision_request(&a, vision::Mode::Drive)
+        .advance(
+            || {
+                n += 1;
+                std::future::ready(Ok(capture::fixture(1)))
+            },
+            |_, _, job, _| {
+                job.generation.fetch_add(1, Ordering::AcqRel);
+                Ok(crate::controls::Outcome::Applied(None))
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(n, 1);
+    assert_eq!(requests.join().unwrap().len(), 1);
+    a.events(&a.bus.ctx.clone());
+    assert!(a.screen.picture.is_none() && a.screen.log.is_empty());
+}
+
+#[tokio::test]
 async fn simulated_stream_clears_stale_points_and_stops_on_source_loss() {
     let mut a = app();
     let ctx = a.bus.ctx.clone();
@@ -847,12 +1086,12 @@ async fn groq_windows_tools_smoke() -> anyhow::Result<()> {
 
 fn fake_action(
     _: &capture::Source,
-    step: vision::Step,
+    _: vision::Step,
     job: &vision::Job,
     _: &capture::Frame,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<crate::controls::Outcome> {
     assert!(job.active());
-    Ok(format!("checked {}", step.description()))
+    Ok(crate::controls::Outcome::Applied(None))
 }
 
 #[tokio::test]
@@ -874,7 +1113,7 @@ async fn multi_step_vision_uses_fresh_frames_and_separate_profile() {
     a.cfg.local_port = port;
     a.screen.connected = true;
     let mut frames = 0;
-    vision_request(&a, vision::Mode::Task)
+    vision_request(&a, vision::Mode::Background)
         .advance(
             || {
                 frames += 1;
@@ -888,7 +1127,7 @@ async fn multi_step_vision_uses_fresh_frames_and_separate_profile() {
     assert_eq!(frames, 3);
     assert_eq!(a.screen.log.len(), 2);
     assert!(a.screen.timing.as_ref().unwrap().contains("Кадр 3"));
-    assert_eq!(a.output, "Звук включён");
+    assert!(a.output.contains("Звук включён") && a.output.contains("проверьте"));
     assert!(a.history.is_empty());
     let requests = requests.join().unwrap();
     let mut images = std::collections::HashSet::new();
@@ -913,8 +1152,8 @@ async fn multi_step_vision_uses_fresh_frames_and_separate_profile() {
 async fn approval_marks_the_target_only_on_the_current_frame() {
     let mut a = app();
     a.screen.connected = true;
-    a.screen.mode = vision::Mode::Task;
-    let job = vision_request(&a, vision::Mode::Task).job;
+    a.screen.mode = vision::Mode::Background;
+    let job = vision_request(&a, vision::Mode::Background).job;
     let (accept, mut rx) = tokio::sync::oneshot::channel();
     job.notify(vision::Update::Picture(capture::fixture(1)));
     job.notify(vision::Update::Point(300, 420));
@@ -929,8 +1168,14 @@ async fn approval_marks_the_target_only_on_the_current_frame() {
         rx.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     );
-    a.screen.pending.take().unwrap().accept.send(()).unwrap();
-    assert_eq!(rx.try_recv(), Ok(()));
+    a.screen
+        .pending
+        .take()
+        .unwrap()
+        .accept
+        .send(crate::controls::Grant::Background)
+        .unwrap();
+    assert_eq!(rx.try_recv(), Ok(crate::controls::Grant::Background));
     job.notify(vision::Update::Picture(capture::fixture(2)));
     a.events(&a.bus.ctx.clone());
     assert!(a.screen.point.is_none());
@@ -942,7 +1187,7 @@ async fn unchanged_window_stops_before_another_upload() {
     let (port, requests) = sequence(200, vec![reply_sse(r#"{"action":"press","name":"Next"}"#)]);
     a.cfg.ollama_port = port;
     let mut frames = 0;
-    let err = vision_request(&a, vision::Mode::Task)
+    let err = vision_request(&a, vision::Mode::Background)
         .advance(
             || {
                 frames += 1;
@@ -973,7 +1218,7 @@ async fn repeat_steps_are_blocked_even_if_label_case_changes() {
     );
     a.cfg.ollama_port = port;
     let mut frames = 0;
-    let err = vision_request(&a, vision::Mode::Task)
+    let err = vision_request(&a, vision::Mode::Background)
         .advance(
             || {
                 frames += 1;
@@ -1022,7 +1267,7 @@ async fn guide_can_only_point_at_a_frame() {
 async fn monitor_is_read_only_and_cancel_invalidates_consent() {
     let mut a = app();
     a.screen.connected = true;
-    let mut task = vision_request(&a, vision::Mode::Task);
+    let mut task = vision_request(&a, vision::Mode::Background);
     task.source = capture::Source::Monitor {
         handle: 0,
         bounds: Default::default(),

@@ -10,6 +10,7 @@ mod guide;
 #[cfg_attr(test, allow(dead_code))]
 mod hotkeys;
 mod intent;
+mod launch;
 mod programs;
 mod ui;
 mod vision;

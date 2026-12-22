@@ -1,6 +1,78 @@
 use super::*;
 
 impl App {
+    pub(super) fn duplex_enabled(&self) -> bool {
+        self.mode == Some(Mode::Live)
+            && self.cfg.tts
+            && self.cfg.speaker_mode
+            && self.cfg.duplex
+            && !self.headphones
+    }
+    pub fn learn_keyphrase(&mut self) {
+        if self.recording || self.busy {
+            return;
+        }
+        let Some(sample) = self.voice.sample.as_ref() else {
+            return;
+        };
+        if self.voice.sampling_mic.as_ref() != Some(&self.draft.microphone) {
+            self.message = "Микрофон изменился. Запишите новую пробу.".into();
+            return;
+        }
+        self.message = match audio::Keyphrase::learn(sample) {
+            Ok(template) => {
+                self.keyphrase = Some((self.draft.microphone.clone(), template));
+                self.voice.sample = None;
+                "Образец готов до выхода из приложения. Сохраните настройки и нажмите «По имени»."
+                    .into()
+            }
+            Err(err) => err.to_string(),
+        };
+    }
+    pub(super) fn accept_audio(&mut self, pcm: &[i16]) -> bool {
+        if self.voice.standby || self.filter_voice {
+            let Some((_, template)) = self
+                .keyphrase
+                .as_ref()
+                .filter(|(mic, _)| *mic == self.cfg.microphone)
+            else {
+                self.cancel();
+                self.status = "Образец для выбранного микрофона недоступен".into();
+                return false;
+            };
+            if self.voice.standby && !std::mem::take(&mut self.voice.armed_phrase) {
+                if template.matches(pcm) {
+                    self.invalidate();
+                    self.voice.armed_until = Some(Instant::now() + Duration::from_secs(8));
+                    self.status = "Обращение распознано · слушаю одну фразу 8 секунд".into();
+                    self.bus.ctx.request_repaint_after(Duration::from_secs(8));
+                }
+                return false;
+            }
+            if !template.similar_voice(pcm) {
+                if !self.busy {
+                    self.voice.armed_phrase = false;
+                    self.finish("Фраза пропущена · голос отличается от образца");
+                }
+                return false;
+            }
+        }
+        if pcm.is_empty() {
+            self.voice.armed_phrase = false;
+            self.voice.stop_partial();
+            self.finish("Шум пропущен · продолжаю слушать");
+            return false;
+        }
+        if self.cfg.game_audio
+            && self.cfg.speech == crate::config::Speech::Groq
+            && !self.live_budget.take(Instant::now())
+        {
+            self.cancel();
+            self.status="Live остановлен после 9 запросов речи за минуту. Подождите или используйте горячую клавишу.".into();
+            return false;
+        }
+        true
+    }
     pub fn check_audio_model(&mut self) {
         self.cancel();
         self.busy = true;
@@ -57,6 +129,7 @@ impl App {
         self.busy = true;
         let (id, cid, bus) = (self.id(), self.capture_id, self.bus.clone());
         let name = self.draft.microphone.clone();
+        self.voice.sampling_mic = Some(name.clone());
         let stop = self.stop.clone();
         let opts = audio::Recording {
             diagnostic: true,
@@ -95,6 +168,8 @@ impl App {
     }
     pub(super) fn preview_audio(&mut self, pcm: Vec<i16>) {
         if !self.cfg.partials
+            || self.voice.standby
+            || (self.mode == Some(Mode::Live) && self.filter_voice)
             || !self.cfg.speech.local()
             || self.busy
             || (self.mode == Some(Mode::Live) && self.cfg.wake)
@@ -115,7 +190,14 @@ impl App {
 
     pub(super) fn accept_transcript(&mut self, mut text: String) {
         self.voice.retry = None;
-        if self.mode == Some(Mode::Live) && self.cfg.wake {
+        let live = self.mode == Some(Mode::Live);
+        if live && self.duplex_enabled() && self.voice.echo_text(&text, self.speech_stop.is_some())
+        {
+            self.voice.armed_phrase = false;
+            self.finish("Эхо пропущено · продолжаю слушать");
+            return;
+        }
+        if live && self.cfg.wake && !self.voice.standby {
             let armed = std::mem::take(&mut self.voice.armed_phrase)
                 || self
                     .voice
@@ -130,14 +212,33 @@ impl App {
                     return;
                 }
                 text = tail.to_owned();
-            } else if !armed
-                && !matches!(
-                    text.trim_end_matches(['.', '!']).to_lowercase().as_str(),
-                    "стоп" | "stop" | "отмена"
-                )
-            {
+            } else if !armed && voice::turn(&text) != voice::Turn::Stop {
                 self.finish("Жду «Окей, Кинни»");
                 return;
+            }
+        }
+        if self.mode == Some(Mode::Assistant) || live {
+            match voice::turn(&text) {
+                voice::Turn::Stop => {
+                    self.cancel();
+                    return;
+                }
+                voice::Turn::Ignore => {
+                    self.finish("Фоновая фраза пропущена");
+                    return;
+                }
+                voice::Turn::Clarify => {
+                    self.transcript = text;
+                    self.output = if self.cfg.english {
+                        "Please repeat the complete request with the final target or value."
+                    } else {
+                        "Повторите просьбу целиком с нужным названием или числом."
+                    }
+                    .into();
+                    self.finish("Нужно уточнение · действий не было");
+                    return;
+                }
+                voice::Turn::Ready => {}
             }
         }
         self.transcript = text;

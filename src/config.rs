@@ -59,6 +59,9 @@ pub struct Settings {
     pub wake: bool,
     pub noisy_room: bool,
     pub speaker_mode: bool,
+    pub duplex: bool,
+    pub game_audio: bool,
+    pub pause_ms: u16,
     pub paragraphs: bool,
     pub groq_chat: String,
     pub router_chat: String,
@@ -98,6 +101,9 @@ impl Default for Settings {
             wake: false,
             noisy_room: false,
             speaker_mode: false,
+            duplex: false,
+            game_audio: true,
+            pause_ms: 500,
             paragraphs: false,
             groq_chat: GROQ_CHAT.into(),
             router_chat: ROUTER_FREE.into(),
@@ -125,6 +131,7 @@ impl Default for Settings {
 impl Settings {
     /// Only applied on explicit selection. Connecting a screen is a separate action.
     pub fn use_groq(&mut self) {
+        self.game_audio = true;
         self.offline = false;
         self.speech = Speech::Groq;
         self.groq_stt = GROQ_STT.into();
@@ -191,6 +198,10 @@ impl Settings {
         }
     }
     pub fn check_speech(&self) -> Result<()> {
+        ensure!(
+            (300..=1500).contains(&self.pause_ms),
+            "Пауза Live должна быть от 300 до 1500 мс"
+        );
         ensure!(
             !self.offline || self.speech.local(),
             "Облачное распознавание отключено"
@@ -404,6 +415,21 @@ mod tests {
         assert!(s.missing_groq_models(&[GROQ_CHAT.into()]).is_empty());
     }
 
+    #[test]
+    fn live_defaults_are_compatible_and_pause_is_bounded() {
+        let mut s: Settings =
+            serde_json::from_str(r#"{"speech":"Whisper","speaker_mode":true}"#).unwrap();
+        assert!(s.game_audio && !s.duplex && !s.wake && s.pause_ms == 500);
+        for pause in [0, 299, 1501] {
+            s.pause_ms = pause;
+            assert!(s.check_speech().is_err());
+        }
+        s.pause_ms = 800;
+        s.game_audio = false;
+        s.use_groq();
+        assert!(s.game_audio && !s.partials && !s.wake && s.pause_ms == 800);
+        assert!(s.validate().is_ok());
+    }
     #[test]
     fn offline_cannot_select_cloud() {
         let mut s = Settings {

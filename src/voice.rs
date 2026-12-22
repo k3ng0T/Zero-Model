@@ -12,6 +12,10 @@ use tokio::task::JoinHandle;
 
 #[derive(Default)]
 pub struct Voice {
+    pub standby: bool,
+    pub echo: audio::Echo,
+    pub last_spoken: Option<(String, Instant)>,
+    pub sampling_mic: Option<String>,
     pub duration: std::time::Duration,
     pub recognition_started: Option<Instant>,
     pub metrics: Option<std::time::Duration>,
@@ -27,11 +31,208 @@ pub struct Voice {
 }
 
 impl Voice {
+    pub fn echo_text(&self, text: &str, speaking: bool) -> bool {
+        let Some((spoken, at)) = &self.last_spoken else {
+            return false;
+        };
+        if !speaking && at.elapsed().as_secs() >= 5 {
+            return false;
+        }
+        let clean = |s: &str| {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let heard = clean(text);
+        if heard.is_empty() {
+            return false;
+        }
+        let answer = clean(spoken);
+        heard == answer
+            || (heard.len() >= 3 && answer.windows(heard.len()).any(|part| part == heard))
+    }
+
     pub fn stop_partial(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.abort();
         }
         self.partial.clear();
+    }
+}
+
+#[derive(Default)]
+pub struct LiveBudget(std::collections::VecDeque<Instant>);
+
+impl LiveBudget {
+    // Reserve one request per minute for push-to-talk. No deferred sends.
+    pub fn take(&mut self, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.duration_since(*t).as_secs() >= 60)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= 9 {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Turn {
+    Stop,
+    Ignore,
+    Clarify,
+    Ready,
+}
+
+/// Applies to final voice input only, before screen, local tools or chat.
+pub fn turn(text: &str) -> Turn {
+    let normalized = text.to_lowercase();
+    let words = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let words = match words.as_slice() {
+        ["окей" | "ок" | "ok" | "okay", "кинни" | "кини" | "kinny" | "kinney", rest @ ..]
+        | ["кинни" | "кини" | "kinny" | "kinney", rest @ ..] => rest,
+        all => all,
+    };
+    let phrase = words.join(" ");
+    if matches!(
+        phrase.as_str(),
+        "стоп"
+            | "остановись"
+            | "отмена"
+            | "хватит"
+            | "stop"
+            | "cancel"
+            | "never mind"
+            | "отмени"
+            | "забудь"
+            | "ничего не делай"
+            | "отмени запрос"
+    ) {
+        return Turn::Stop;
+    }
+    if matches!(
+        phrase.as_str(),
+        "" | "э"
+            | "эм"
+            | "мм"
+            | "м м"
+            | "мг"
+            | "ага"
+            | "uh"
+            | "um"
+            | "hmm"
+            | "музыка"
+            | "аплодисменты"
+            | "шум"
+            | "спасибо за просмотр"
+            | "продолжение следует"
+            | "thanks for watching"
+    ) {
+        return Turn::Ignore;
+    }
+    let fragment = matches!(
+        phrase.as_str(),
+        "открой"
+            | "запусти"
+            | "громкость"
+            | "поставь"
+            | "сделай"
+            | "установи"
+            | "поставь громкость"
+            | "установи громкость"
+            | "сделай громкость"
+            | "открой мне"
+            | "open"
+            | "launch"
+            | "set volume"
+            | "включи"
+            | "выключи"
+            | "подожди"
+            | "стоп нет"
+            | "нет"
+            | "нет другой"
+            | "the other one"
+            | "второй"
+            | "третий"
+    );
+    let correction = words.iter().enumerate().any(|(i, w)| {
+        i > 0
+            && matches!(
+                *w,
+                "нет"
+                    | "точнее"
+                    | "вернее"
+                    | "отбой"
+                    | "вместо"
+                    | "передумал"
+                    | "передумала"
+                    | "instead"
+                    | "rather"
+                    | "scratch"
+            )
+    }) && (words.iter().any(|w| {
+        w.bytes().any(|b| b.is_ascii_digit())
+            || matches!(
+                *w,
+                "первый"
+                    | "второй"
+                    | "третий"
+                    | "открой"
+                    | "запусти"
+                    | "громкость"
+                    | "открыть"
+                    | "включи"
+                    | "выключи"
+                    | "open"
+                    | "launch"
+                    | "volume"
+                    | "second"
+                    | "third"
+            )
+    }) || normalized.contains(", нет,")
+        || normalized.contains("… нет,"));
+    let incomplete = matches!(
+        words.last(),
+        Some(&("и" | "или" | "затем" | "потом" | "на" | "and" | "then" | "or" | "to"))
+    );
+    let ambiguous = matches!(
+        words.first(),
+        Some(
+            &("открой"
+                | "запусти"
+                | "поставь"
+                | "сделай"
+                | "включи"
+                | "выключи"
+                | "open"
+                | "launch"
+                | "set")
+        )
+    ) && words.iter().any(|w| {
+        matches!(
+            *w,
+            "или" | "or" | "не" | "not" | "этот" | "тот" | "это" | "другой" | "другую" | "other"
+        )
+    });
+    if fragment
+        || correction
+        || incomplete
+        || ambiguous
+        || normalized.starts_with("нет,")
+        || normalized.starts_with("no,")
+    {
+        Turn::Clarify
+    } else {
+        Turn::Ready
     }
 }
 
@@ -183,6 +384,44 @@ pub async fn dictate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrections_and_fragments_do_not_launch_tasks() {
+        for text in [
+            "второй… нет, третий",
+            "Открой Telegram, нет, Discord!",
+            "громкость 35, нет 20",
+            "Открой калькулятор и",
+            "open Steam or Discord",
+            "Открой этот",
+            "Открой",
+            "Нет, не надо",
+        ] {
+            assert_eq!(turn(text), Turn::Clarify, "{text}");
+        }
+        assert_eq!(turn("отмена!"), Turn::Stop);
+        assert_eq!(turn("Окей, Кинни, стоп!"), Turn::Stop);
+        assert_eq!(turn("Кинни, открой"), Turn::Clarify);
+        assert_eq!(turn("Спасибо за просмотр!"), Turn::Ignore);
+        for text in [
+            "Скажи подробнее",
+            "Почему нет звука?",
+            "не открывай настройки, объясни как",
+            "громкость 35 процентов",
+        ] {
+            assert_eq!(turn(text), Turn::Ready, "{text}");
+        }
+    }
+    #[test]
+    fn game_budget_is_rolling_and_never_enqueues_retries() {
+        let mut budget = LiveBudget::default();
+        let now = Instant::now();
+        for _ in 0..9 {
+            assert!(budget.take(now));
+        }
+        assert!(!budget.take(now + std::time::Duration::from_secs(59)));
+        assert!(budget.take(now + std::time::Duration::from_secs(60)));
+        assert_eq!(budget.0.len(), 1);
+    }
     #[test]
     fn activation_and_paragraphs() {
         assert_eq!(

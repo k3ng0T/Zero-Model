@@ -953,6 +953,156 @@ async fn ollama_speech_is_local_and_never_executes_dictation() {
 }
 
 #[tokio::test]
+async fn standby_only_one_matching_turn_reaches_local_mock() {
+    let mut a = app();
+    a.cfg.use_groq();
+    a.draft = a.cfg.clone();
+    let make = |period: usize| {
+        (0..320 * 32)
+            .map(|i| {
+                let t = std::f32::consts::TAU * i as f32 / period as f32;
+                let h = [3., 6., 2., 8.][i / 320 / 8];
+                ((2000. * t.sin() + 1500. * (t * h).sin()) * (if i < 320 * 18 { 1. } else { 0.65 }))
+                    as i16
+            })
+            .collect::<Vec<_>>()
+    };
+    let keyword = make(100);
+    let speaker = make(104);
+    let background = make(52);
+    a.voice.sample = Some(Arc::new(
+        [keyword.clone(), vec![0; audio::RATE / 2], keyword.clone()].concat(),
+    ));
+    a.voice.sampling_mic = Some("wrong".into());
+    a.learn_keyphrase();
+    assert!(a.keyphrase.is_none());
+    a.voice.sampling_mic = Some(a.draft.microphone.clone());
+    a.learn_keyphrase();
+    assert!(
+        a.keyphrase.is_some() && a.voice.sample.is_none(),
+        "{}",
+        a.message
+    );
+    a.mode = Some(Mode::Live);
+    a.voice.standby = true;
+    a.recording = true;
+    let ctx = a.bus.ctx.clone();
+    let cid = a.capture_id;
+    let (port, req) = server(200, r#"{"text":"Какая сейчас громкость?"}"#);
+    a.api.groq_test_port = Some(port);
+    let send = |a: &mut App, pcm: Vec<i16>| {
+        a.bus.send(Event::SpeechStarted(cid));
+        a.bus.send(Event::Audio(cid, pcm));
+        a.events(&ctx);
+    };
+    let gen = a.id();
+    send(&mut a, background.clone());
+    assert!(a.id() == gen && a.voice.armed_until.is_none() && a.handle.is_none());
+    send(&mut a, keyword.clone());
+    assert!(a.voice.armed_until.is_some() && a.handle.is_none());
+    send(&mut a, background);
+    assert!(!a.busy && a.handle.is_none() && a.voice.armed_until.is_none());
+    send(&mut a, keyword.clone());
+    a.voice.armed_until = Some(Instant::now());
+    a.events(&ctx);
+    send(&mut a, vec![0; audio::RATE]);
+    assert!(a.handle.is_none() && !a.busy);
+    send(&mut a, keyword);
+    send(&mut a, speaker);
+    drain(&mut a).await;
+    assert!(
+        a.status.contains("Предпросмотр") && a.recording && !a.voice.armed_phrase,
+        "{}",
+        a.status
+    );
+    assert!(req
+        .join()
+        .unwrap()
+        .starts_with(b"POST /openai/v1/audio/transcriptions "));
+    assert!(a.history.is_empty() && a.pending_commands.is_none());
+    a.cancel();
+    assert!(!a.recording && !a.voice.standby && a.keyphrase.is_some());
+    send(&mut a, make(100));
+    assert!(a.handle.is_none() && a.voice.armed_until.is_none());
+}
+
+#[tokio::test]
+async fn live_echo_noise_and_corrections_cannot_call_tools() {
+    let mut a = app();
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    a.allow = true;
+    a.cfg.tts = true;
+    a.cfg.duplex = true;
+    a.cfg.speaker_mode = true;
+    a.voice.last_spoken = Some((
+        "Кинни, открой калькулятор и поставь громкость на 35".into(),
+        Instant::now(),
+    ));
+    a.accept_transcript("Открой калькулятор и поставь громкость на 35!".into());
+    assert!(a.status.contains("Эхо") && a.transcript.is_empty());
+    a.accept_transcript("Поставь громкость на".into());
+    assert!(a.status.contains("Эхо") && a.transcript.is_empty());
+    // The same fragment is an unfinished request once the echo window closes.
+    a.voice.last_spoken.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(6);
+    a.screen.connected = true;
+    for question in [
+        "Второй… нет, третий",
+        "Открой Стим или Телеграм",
+        "Поставь громкость на",
+    ] {
+        a.accept_transcript(question.into());
+        assert!(
+            a.status.contains("уточнение") && a.handle.is_none() && a.recording,
+            "{question} · {}",
+            a.status
+        );
+    }
+    a.accept_transcript("Спасибо за просмотр".into());
+    assert!(a.status.contains("пропущена") && a.history.is_empty() && a.screen.previous.is_none());
+    a.accept_transcript("Стоп!".into());
+    assert!(!a.recording && !a.screen.connected && a.stop.load(Ordering::Acquire));
+    a.mode = Some(Mode::Dictate);
+    a.accept_transcript("Стоп!".into());
+    assert_eq!(a.transcript, "Стоп!");
+}
+
+#[tokio::test]
+async fn game_quota_stops_live_and_keeps_hotkey_profile() {
+    let mut a = app();
+    a.cfg.use_groq();
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    assert!(!a.accept_audio(&[]));
+    for _ in 0..9 {
+        assert!(a.accept_audio(&[100; 320]));
+    }
+    assert!(!a.accept_audio(&[100; 320]));
+    assert!(!a.recording && a.stop.load(Ordering::Acquire) && a.handle.is_none());
+    assert!(a.status.contains("9 запросов"));
+    assert_eq!(a.cfg.speech, Speech::Groq);
+}
+
+#[tokio::test]
+async fn late_partial_loses_to_a_new_live_turn() {
+    let mut a = app();
+    a.cfg.partials = true;
+    a.mode = Some(Mode::Live);
+    a.recording = true;
+    let old = a.id();
+    let ctx = a.bus.ctx.clone();
+    a.voice.worker = Some(a.runtime.spawn(std::future::pending()));
+    a.voice.partial = "громкость".into();
+    a.bus.send(Event::SpeechStarted(a.capture_id));
+    a.bus.send(Event::PartialText(old, "Открой Стим".into()));
+    a.bus.send(Event::Transcript(old, "Открой Стим".into()));
+    a.events(&ctx);
+    assert!(
+        a.voice.worker.is_none() && a.voice.partial.is_empty() && a.output.is_empty() && !a.busy
+    );
+}
+
+#[tokio::test]
 async fn partials_and_unaddressed_voice_cannot_dispatch() {
     let mut a = app();
     a.cfg.wake = true;

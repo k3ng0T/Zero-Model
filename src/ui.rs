@@ -289,6 +289,11 @@ impl App {
                     if ui.button("Live · голос")
                         .on_hover_text("Слушает непрерывно. Каждая фраза после паузы передаётся выбранному сервису. Команды только в предпросмотре.")
                         .clicked(){self.start(Mode::Live,None)}
+                    let ready=self.keyphrase.as_ref().is_some_and(|(mic,_)| *mic==self.cfg.microphone);
+                    if ui.add_enabled(ready && !self.busy,Button::new("По имени"))
+                        .on_disabled_hover_text("Для активации откройте настройки микрофона и запишите два обращения.")
+                        .on_hover_text("Включить микрофон и отключить экран. Скажите обращение отдельно. Одна следующая фраза отправится выбранному распознавателю. Возможны ложные срабатывания. Esc выключает микрофон.")
+                        .clicked(){self.start_standby()}
                 }
                 if self.speech_stop.is_some() && ui.button("Прервать озвучку").on_hover_text("Сохранить ответ и продолжить Live. Esc останавливает весь сеанс.").clicked(){self.stop_speaking()}
                 if ui.add_enabled(self.recording||self.busy,Button::new("Стоп · Esc")).clicked(){self.cancel()}
@@ -296,6 +301,14 @@ impl App {
             if self.cfg.tts {
                 ui.add_enabled(!self.recording,Checkbox::new(&mut self.headphones,"Я в наушниках · озвучивать ответы в Live"))
                     .on_hover_text("Динамики могут запустить повторное распознавание собственного ответа. Для разговора с перебиванием используйте наушники.");
+            }
+            if self
+                .keyphrase
+                .as_ref()
+                .is_some_and(|(mic, _)| *mic == self.cfg.microphone)
+            {
+                ui.add_enabled(!self.recording,Checkbox::new(&mut self.filter_voice,"Live · отсеивать голоса по образцу"))
+                    .on_hover_text("Сравнивает высоту голоса до отправки фразы. Встречаются ошибки. Перебивание после конца фразы, предварительный текст выключен. В режиме «По имени» фильтр работает всегда.");
             }
             hint(ui,format!("Удерживайте Ctrl + Shift + {} для диктовки или Ctrl + Shift + {} для ассистента.",self.cfg.dictate_key,self.cfg.assistant_key));
             hint(
@@ -320,7 +333,8 @@ impl App {
             if self.recording && self.mode == Some(Mode::Live) {
                 ui.colored_label(
                     WARN,
-                    if self.cfg.wake { "Live · локально жду «Окей, Кинни» перед каждой просьбой. Esc завершает сеанс." }
+                    if self.voice.standby { "Микрофон открыт · обращение проверяется на ПК. После обращения одна фраза уходит на распознавание. Esc для выхода." }
+                    else if self.cfg.wake { "Live · локально жду «Окей, Кинни» перед каждой просьбой. Esc завершает сеанс." }
                     else { "Микрофон открыт. Каждая фраза уходит на распознавание. Esc завершает сеанс." },
                 );
             }
@@ -696,11 +710,50 @@ impl App {
             if self.recording || self.voice.sample.is_some() {
                 hint(ui, &self.message);
             }
+            ui.separator();
+            title(ui, "ОБРАЩЕНИЕ ПО ИМЕНИ");
+            hint(ui, "Нажмите «Проверить микрофон». За 5 секунд дважды скажите «Кинни» одинаково с паузой около секунды. Затем нажмите «Запомнить обращение» и сохраните настройки.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!self.busy && self.voice.sample.is_some(), Button::new("Запомнить обращение"))
+                    .on_hover_text("Два образца сравниваются на ПК. После обучения звук удаляется из пробы. Признаки действуют до закрытия приложения.")
+                    .clicked(){self.learn_keyphrase();}
+                if self.keyphrase.is_some() && ui.button("Забыть обращение").clicked() {
+                    self.keyphrase=None;
+                    self.filter_voice=false;
+                    self.message="Образец удалён из памяти".into();
+                }
+            });
+            if self
+                .keyphrase
+                .as_ref()
+                .is_some_and(|(mic, _)| *mic == self.draft.microphone)
+            {
+                ui.colored_label(
+                    MINT,
+                    "Образец готов · на главном экране доступна кнопка «По имени»",
+                );
+            }
+            hint(ui, "Обращение произносится отдельно. Дождитесь статуса «Слушаю одну фразу». При совпадении следующая реплика может уйти в облако. Сходство голосов не гарантирует, кто говорит.");
+            ui.separator();
+            title(ui, "ГОЛОС И НАГРУЗКА");
+            ui.checkbox(&mut self.draft.game_audio,"Экономить ресурсы во время игры")
+                .on_hover_text("Индикатор до 4 раз в секунду. Локальный предварительный текст раз в 4 с. В Live и «По имени» до 9 запросов распознавания Groq за минуту. Удержание клавиши не ограничено этим счётчиком.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Пауза в конце фразы");
+                ui.add(
+                    Slider::new(&mut self.draft.pause_ms, 300..=1500)
+                        .step_by(20.)
+                        .suffix(" мс"),
+                )
+                .on_hover_text(
+                    "Для Live и «По имени». Увеличьте, если Кинни отвечает до окончания вопроса.",
+                );
+            });
             ui.checkbox(&mut self.draft.preview,"Оставлять диктовку в черновике").on_hover_text("Снимите галочку для ввода по горячей клавише в поддерживаемых полях. Enter автоматически не отправляется.");
             ui.checkbox(&mut self.draft.paragraphs,"Преобразовывать «новая строка» и «новый абзац»").on_hover_text("Только при диктовке. Также работают «с новой строки», «на новой строке», «в новом абзаце», «с нового абзаца», new line и new paragraph. Остальные слова сохраняются. В неподдерживаемом поле останется черновик.");
             ui.checkbox(&mut self.draft.noisy_room,"Шумная комната").on_hover_text("Убирает низкочастотный гул и повышает порог активации Live. Для тихой речи отключите.");
             if self.draft.speech.local() {
-                ui.checkbox(&mut self.draft.partials,"Предварительный текст во время речи").on_hover_text("Раз в две секунды локальная модель получает до восьми секунд речи. Возможна дополнительная нагрузка. Только итоговый текст передаётся дальше.");
+                ui.checkbox(&mut self.draft.partials,"Предварительный текст во время речи").on_hover_text("В игровом режиме раз в 4 с передаются последние 4 с, в обычном раз в 2 с до 8 с речи. Только локально. Для действий используется итоговый текст.");
                 ui.checkbox(&mut self.draft.wake,"Live · ждать «Окей, Кинни»").on_hover_text("Запустите Live. Локальный сервер распознаёт каждую фразу. В чат и зрение попадёт только запрос после обращения. Можно сказать OK Kinny. Предварительный текст в этом режиме выключен.");
             }
         });
@@ -771,7 +824,11 @@ impl App {
                         Slider::new(&mut self.draft.tts_volume, 0..=100).text("Громкость голоса"),
                     );
                 });
-                ui.checkbox(&mut self.draft.speaker_mode, "Live · отвечать через динамики").on_hover_text("Во время ответа и ещё 380 мс входящий звук отбрасывается, чтобы избежать эха. Для перебивания голосом используйте режим наушников. Esc работает всегда.");
+                ui.checkbox(&mut self.draft.speaker_mode, "Live · отвечать через динамики").on_hover_text("По умолчанию звук микрофона отбрасывается на время ответа и ещё 380 мс. Esc работает всегда.");
+                if self.draft.speaker_mode {
+                    ui.checkbox(&mut self.draft.duplex,"Перебивать голосом через динамики · эксперимент")
+                        .on_hover_text("Вычитает озвучку Кинни из микрофона. Может увеличить нагрузку и задержку до начала речи. Если Кинни слышит себя, отключите эту опцию или используйте наушники.");
+                }
             }
             if self.draft.chat == Chat::Off {
                 hint(

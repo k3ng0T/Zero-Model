@@ -6,7 +6,7 @@ use cpal::{
 use std::{
     io::Cursor,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{sync_channel, RecvTimeoutError},
         Arc,
     },
@@ -17,6 +17,10 @@ pub const RATE: usize = 16000;
 const BLOCK: usize = RATE / 50;
 pub const LIMIT: usize = RATE * 90;
 pub const DICTATION_LIMIT: usize = RATE * 600;
+mod activation;
+mod echo;
+pub use activation::Keyphrase;
+pub use echo::Echo;
 
 #[derive(Default)]
 pub struct Recording {
@@ -25,6 +29,9 @@ pub struct Recording {
     pub dictate: bool,
     pub noisy: bool,
     pub partials: bool,
+    pub game: bool,
+    pub pause_ms: u16,
+    pub echo: Option<Echo>,
     pub mute_input: Arc<AtomicBool>,
 }
 
@@ -111,6 +118,14 @@ pub fn import_wav(path: &std::path::Path) -> Result<Vec<i16>> {
     Ok(out)
 }
 pub fn play_test(pcm: Arc<Vec<i16>>, cancelled: impl Fn() -> bool) -> Result<()> {
+    play_pcm(pcm, None, cancelled)
+}
+
+pub fn play_pcm(
+    pcm: Arc<Vec<i16>>,
+    echo: Option<&Echo>,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
     let device = cpal::default_host()
         .default_output_device()
         .context("Нет устройства воспроизведения")?;
@@ -118,27 +133,66 @@ pub fn play_test(pcm: Arc<Vec<i16>>, cancelled: impl Fn() -> bool) -> Result<()>
     let cfg = format.config();
     let done = Arc::new(AtomicBool::new(false));
     let failed = Arc::new(AtomicBool::new(false));
+    let cursor = Arc::new(AtomicUsize::new(0));
     let build = |kind: SampleFormat| match kind {
-        SampleFormat::F32 => playback::<f32>(&device, &cfg, pcm, done.clone(), failed.clone()),
-        SampleFormat::I16 => playback::<i16>(&device, &cfg, pcm, done.clone(), failed.clone()),
-        SampleFormat::U16 => playback::<u16>(&device, &cfg, pcm, done.clone(), failed.clone()),
-        SampleFormat::I32 => playback::<i32>(&device, &cfg, pcm, done.clone(), failed.clone()),
+        SampleFormat::F32 => playback::<f32>(
+            &device,
+            &cfg,
+            pcm.clone(),
+            done.clone(),
+            failed.clone(),
+            cursor.clone(),
+        ),
+        SampleFormat::I16 => playback::<i16>(
+            &device,
+            &cfg,
+            pcm.clone(),
+            done.clone(),
+            failed.clone(),
+            cursor.clone(),
+        ),
+        SampleFormat::U16 => playback::<u16>(
+            &device,
+            &cfg,
+            pcm.clone(),
+            done.clone(),
+            failed.clone(),
+            cursor.clone(),
+        ),
+        SampleFormat::I32 => playback::<i32>(
+            &device,
+            &cfg,
+            pcm.clone(),
+            done.clone(),
+            failed.clone(),
+            cursor.clone(),
+        ),
         other => bail!("Неподдерживаемый аудиовыход {other}"),
     };
     let stream = build(format.sample_format())?;
     if cancelled() {
         return Ok(());
     }
-    stream.play()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !cancelled() && !done.load(Ordering::Acquire) {
-        ensure!(
-            Instant::now() < deadline && !failed.load(Ordering::Acquire),
-            "Воспроизведение прервано"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + Duration::from_secs(3 + (pcm.len() / RATE) as u64);
+    if let Some(bus) = echo {
+        bus.begin(pcm, cursor.clone());
     }
-    Ok(())
+    let result = (|| -> Result<()> {
+        stream.play()?;
+        while !cancelled() && !done.load(Ordering::Acquire) {
+            ensure!(
+                Instant::now() < deadline && !failed.load(Ordering::Acquire),
+                "Воспроизведение прервано"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    })();
+    drop(stream);
+    if let Some(bus) = echo {
+        bus.end(&cursor);
+    }
+    result
 }
 
 fn playback<T: cpal::SizedSample + cpal::FromSample<f32> + Copy>(
@@ -147,6 +201,7 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32> + Copy>(
     pcm: Arc<Vec<i16>>,
     done: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    cursor: Arc<AtomicUsize>,
 ) -> Result<cpal::Stream> {
     let mut index = 0u64;
     let rate = cfg.sample_rate.0 as u64;
@@ -160,6 +215,7 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32> + Copy>(
                 frame.fill(T::from_sample(x));
                 index += RATE as u64;
             }
+            cursor.store((index / rate) as usize, Ordering::Relaxed);
             if index / rate > (pcm.len() + RATE / 5) as u64 {
                 done.store(true, Ordering::Release);
             }
@@ -187,6 +243,7 @@ pub fn voiced(samples: &[i16]) -> bool {
 
 // Continuous 20 ms windows. Retain a short lead-in without retaining the entire session.
 struct Detector {
+    silence_blocks: u32,
     noisy: bool,
     pre: std::collections::VecDeque<i16>,
     speech: Vec<i16>,
@@ -196,11 +253,14 @@ struct Detector {
     peak: f32,
     steady: u32,
     last: f32,
+    flat: u32,
 }
 impl Default for Detector {
     fn default() -> Self {
         Self {
-            pre: Default::default(),
+            pre: std::collections::VecDeque::with_capacity(RATE * 3 / 10 + BLOCK),
+            silence_blocks: 25,
+            flat: 0,
             noisy: false,
             speech: vec![],
             floor: -64.,
@@ -218,9 +278,8 @@ impl Detector {
         let talking = db > (self.floor + 11.).max(if self.noisy { -38. } else { -48. });
         if self.speech.is_empty() {
             self.pre.extend(x);
-            while self.pre.len() > RATE * 3 / 10 {
-                self.pre.pop_front();
-            }
+            self.pre
+                .drain(..self.pre.len().saturating_sub(RATE * 3 / 10));
             if !talking {
                 self.attack = 0;
                 self.floor = self.floor * 0.95 + db * 0.05;
@@ -241,15 +300,25 @@ impl Detector {
         } else {
             0
         };
+        self.flat = if talking && (db - self.last).abs() < 0.75 {
+            self.flat + 1
+        } else {
+            0
+        };
         self.last = db;
-        if self.quiet >= 25 || self.steady >= 40 {
+        if self.quiet >= self.silence_blocks
+            || self.steady >= self.silence_blocks.max(40)
+            || self.flat >= 100
+        {
             let audio = std::mem::take(&mut self.speech);
-            let floor = if self.steady >= 40 { db } else { self.floor };
-            *self = Self {
-                floor,
-                noisy: self.noisy,
-                ..Default::default()
-            };
+            if self.quiet < self.silence_blocks {
+                self.floor = db.min(-32.);
+            }
+            self.steady = 0;
+            self.flat = 0;
+            self.attack = 0;
+            self.peak = -96.;
+            self.quiet = 0;
             return Some(audio);
         }
         None
@@ -327,6 +396,11 @@ pub fn record(
     let mut audio = vec![];
     let mut vad = Detector {
         noisy: opts.noisy,
+        silence_blocks: if opts.pause_ms == 0 {
+            25
+        } else {
+            u32::from(opts.pause_ms.clamp(300, 1500)).div_ceil(20)
+        },
         ..Default::default()
     };
     let mut last_partial = 0;
@@ -334,6 +408,8 @@ pub fn record(
     let mut dc = 0.0;
     let mut last = Instant::now();
     let mut tick = last;
+    let mut last_meter = 0f32;
+    let meter_interval = Duration::from_millis(if opts.game { 250 } else { 100 });
     while !stop.load(Ordering::Acquire) {
         ensure!(
             !lost.load(Ordering::Relaxed),
@@ -353,6 +429,7 @@ pub fn record(
             if !vad.speech.is_empty() || !vad.pre.is_empty() {
                 vad = Detector {
                     noisy: opts.noisy,
+                    silence_blocks: vad.silence_blocks,
                     ..Default::default()
                 };
             }
@@ -360,7 +437,7 @@ pub fn record(
             continue;
         }
         let from = audio.len();
-        for s in samples {
+        for &s in &samples.pcm[..samples.used] {
             if opts.noisy {
                 // Attenuate low-frequency rumble before downsampling.
                 dc += (s - dc) * (450.0 / resample.rate as f32).min(1.);
@@ -369,8 +446,13 @@ pub fn record(
                 resample.sample(s, &mut audio)
             }
         }
-        if tick.elapsed() >= Duration::from_millis(100) {
-            meter(((level(&audio[from..]) + 60.) / 60.).clamp(0., 1.));
+        if tick.elapsed() >= meter_interval {
+            let value = ((level(&audio[from..]) + 60.) / 60.).clamp(0., 1.);
+            if !opts.game || (value - last_meter).abs() >= 0.06 || (value == 0. && last_meter > 0.)
+            {
+                meter(value);
+                last_meter = value;
+            }
             tick = last;
         }
         if opts.diagnostic && audio.len() >= RATE * 5 {
@@ -379,11 +461,19 @@ pub fn record(
         }
         if live {
             let end = audio.len() / BLOCK * BLOCK;
-            for chunk in audio[..end].as_chunks::<BLOCK>().0 {
+            for chunk in audio[..end].as_chunks_mut::<BLOCK>().0 {
+                if let Some(echo) = &opts.echo {
+                    echo.clean(chunk);
+                }
                 let waiting = vad.speech.is_empty();
                 if let Some(utterance) = vad.push(chunk) {
                     last_partial = 0;
-                    on_audio(utterance)
+                    if activation::speech_like(&utterance, opts.noisy) {
+                        on_audio(utterance)
+                    } else {
+                        // End the UI turn without calling a recognizer.
+                        on_audio(Vec::new())
+                    }
                 } else if waiting && !vad.speech.is_empty() {
                     on_start()
                 }
@@ -401,9 +491,12 @@ pub fn record(
         }
         if opts.partials {
             let pcm = if live { &vad.speech } else { &audio };
-            if pcm.len() >= last_partial + RATE * 2 {
+            let interval = if opts.game { RATE * 4 } else { RATE * 2 };
+            if pcm.len() >= last_partial + interval {
                 last_partial = pcm.len();
-                let tail = &pcm[pcm.len().saturating_sub(RATE * 8)..];
+                let tail = &pcm[pcm
+                    .len()
+                    .saturating_sub(RATE * if opts.game { 4 } else { 8 })..];
                 if voiced(tail) {
                     partial(tail.to_vec());
                 }
@@ -420,10 +513,15 @@ pub fn record(
     }
     Ok(())
 }
+// Fixed storage for the real-time CPAL callback. No per-packet heap allocation.
+struct Packet {
+    pcm: [f32; 1024],
+    used: usize,
+}
 fn stream<T: cpal::SizedSample + Copy>(
     d: &Device,
     cfg: &StreamConfig,
-    tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+    tx: std::sync::mpsc::SyncSender<Packet>,
     lost: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
@@ -434,18 +532,22 @@ where
     Ok(d.build_input_stream(
         cfg,
         move |data: &[T], _| {
-            let mono = data
-                .chunks_exact(channels)
-                .map(|frame| {
-                    frame
+            for part in data.chunks(1024 * channels) {
+                let mut packet = Packet {
+                    pcm: [0.; 1024],
+                    used: part.len() / channels,
+                };
+                for (out, frame) in packet.pcm.iter_mut().zip(part.chunks_exact(channels)) {
+                    *out = frame
                         .iter()
                         .map(|s| cpal::Sample::to_sample::<f32>(*s))
                         .sum::<f32>()
-                        / channels as f32
-                })
-                .collect();
-            if tx.try_send(mono).is_err() {
-                lost.store(true, Ordering::Relaxed);
+                        / channels as f32;
+                }
+                if tx.try_send(packet).is_err() {
+                    lost.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
         },
         move |_| fail.store(true, Ordering::Relaxed),
@@ -509,6 +611,46 @@ mod tests {
             vad.push(&[2600; BLOCK]);
         }
         assert!(!vad.speech.is_empty());
+    }
+    #[test]
+    fn ten_minutes_of_idle_audio_stay_bounded() {
+        let mut detector = Detector::default();
+        let start = Instant::now();
+        let block = std::hint::black_box([0i16; BLOCK]);
+        let capacity = detector.pre.capacity();
+        for _ in 0..(600 * RATE / BLOCK) {
+            assert!(detector.push(std::hint::black_box(&block)).is_none());
+        }
+        assert!(detector.speech.is_empty());
+        assert_eq!(detector.pre.len(), RATE * 3 / 10);
+        assert_eq!(detector.pre.capacity(), capacity);
+        eprintln!(
+            "VAD only · 600 s synthetic silence · {:?} · retained {} samples",
+            start.elapsed(),
+            detector.pre.len()
+        );
+    }
+    #[test]
+    fn custom_pause_and_steady_noise_reset() {
+        let mut vad = Detector {
+            silence_blocks: 15,
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            vad.push(&[3200; BLOCK]);
+        }
+        for _ in 0..14 {
+            assert!(vad.push(&[0; BLOCK]).is_none());
+        }
+        assert!(vad.push(&[0; BLOCK]).is_some());
+        let mut count = 0;
+        for _ in 0..120 {
+            if let Some(pcm) = vad.push(&[600; BLOCK]) {
+                assert!(!activation::speech_like(&pcm, false));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
     }
     #[test]
     fn pauses() {

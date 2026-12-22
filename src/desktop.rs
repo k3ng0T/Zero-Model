@@ -576,6 +576,7 @@ pub fn speak(
     language: &str,
     rate: i32,
     volume: u16,
+    echo: Option<&crate::audio::Echo>,
     cancelled: impl Fn() -> bool,
 ) -> Result<()> {
     let _com = Com::init()?;
@@ -596,6 +597,28 @@ pub fn speak(
         }
         voice.SetRate(rate)?;
         voice.SetVolume(volume)?;
+        // Only render our own voice. Never open the system output as a recording device.
+        let memory = if echo.is_some() {
+            let memory = windows::Win32::UI::Shell::SHCreateMemStream(None)
+                .context("Не удалось создать поток озвучки")?;
+            let stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
+            let wave = WAVEFORMATEX {
+                wFormatTag: 1,
+                nChannels: 1,
+                nSamplesPerSec: crate::audio::RATE as u32,
+                nAvgBytesPerSec: crate::audio::RATE as u32 * 2,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            // SPDFID_WaveFormatEx, Windows SDK sapi.h
+            let format = windows::core::GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+            stream.SetBaseStream(&memory, &format, &wave)?;
+            voice.SetOutput(&stream, false)?;
+            Some(memory)
+        } else {
+            None
+        };
         let flags = (SPF_ASYNC.0 | SPF_IS_NOT_XML.0) as u32;
         if cancelled() {
             return Ok(());
@@ -607,6 +630,22 @@ pub fn speak(
                 50,
             );
             if status == S_OK {
+                if let Some(memory) = &memory {
+                    let mut bytes = 0;
+                    memory.Seek(0, STREAM_SEEK_END, Some(&mut bytes))?;
+                    ensure!(
+                        bytes > 0 && bytes % 2 == 0 && bytes <= 2 * crate::audio::RATE as u64 * 180,
+                        "Длина озвучки вне диапазона"
+                    );
+                    memory.Seek(0, STREAM_SEEK_SET, None)?;
+                    let mut pcm = vec![0i16; (bytes / 2) as usize];
+                    let mut read = 0;
+                    memory
+                        .Read(pcm.as_mut_ptr().cast(), bytes as u32, Some(&mut read))
+                        .ok()?;
+                    ensure!(u64::from(read) == bytes, "Неполный звук от SAPI");
+                    return crate::audio::play_pcm(std::sync::Arc::new(pcm), echo, cancelled);
+                }
                 return Ok(());
             }
             status.ok()?;

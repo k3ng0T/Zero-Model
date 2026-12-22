@@ -25,6 +25,9 @@ enum OperationTime {
 }
 
 pub struct App {
+    pub keyphrase: Option<(String, audio::Keyphrase)>,
+    pub filter_voice: bool,
+    live_budget: voice::LiveBudget,
     pub voice: voice::Voice,
     pub screen: vision::Screen,
     pub cfg: Settings,
@@ -112,6 +115,9 @@ impl App {
         });
         crate::ui::style(&ctx);
         Self {
+            keyphrase: None,
+            filter_voice: false,
+            live_budget: Default::default(),
             voice: Default::default(),
             screen: Default::default(),
             groq_missing: !cfg!(test) && cfg.uses_groq() && Service::Groq.read().is_err(),
@@ -243,6 +249,14 @@ impl App {
             self.api.reset_whisper();
         }
         self.cfg = self.draft.clone();
+        if self
+            .keyphrase
+            .as_ref()
+            .is_some_and(|(mic, _)| *mic != self.cfg.microphone)
+        {
+            self.keyphrase = None;
+            self.filter_voice = false;
+        }
         self.groq_missing = self.cfg.uses_groq() && Service::Groq.read().is_err();
         if let Some(h) = &self.hotkeys {
             h.update(self.cfg.dictate_key, self.cfg.assistant_key);
@@ -275,7 +289,21 @@ impl App {
         }));
     }
     pub fn start(&mut self, mode: Mode, hotkey_window: Option<isize>) {
-        if mode == Mode::Dictate {
+        self.begin_capture(mode, hotkey_window, false);
+    }
+    pub fn start_standby(&mut self) {
+        if !self
+            .keyphrase
+            .as_ref()
+            .is_some_and(|(mic, _)| *mic == self.cfg.microphone)
+        {
+            self.status = "Сначала запишите два образца обращения в настройках микрофона".into();
+            return;
+        }
+        self.begin_capture(Mode::Live, None, true);
+    }
+    fn begin_capture(&mut self, mode: Mode, hotkey_window: Option<isize>, standby: bool) {
+        if mode == Mode::Dictate || standby {
             self.cancel();
         } else {
             self.reset_input();
@@ -295,7 +323,10 @@ impl App {
             self.finish(&e.to_string());
             return;
         }
-        self.status = if mode == Mode::Live && self.cfg.wake {
+        self.voice.standby = standby;
+        self.status = if standby {
+            "Жду обращение · локально"
+        } else if mode == Mode::Live && self.cfg.wake {
             "Жду «Окей, Кинни»"
         } else if mode == Mode::Live {
             "Слушаю до паузы"
@@ -312,11 +343,18 @@ impl App {
         let cid = self.capture_id;
         let live = mode == Mode::Live;
         let opts = audio::Recording {
+            game: self.cfg.game_audio,
+            pause_ms: self.cfg.pause_ms,
+            echo: self.duplex_enabled().then(|| self.voice.echo.clone()),
             diagnostic: false,
             live,
             dictate: mode == Mode::Dictate,
             noisy: self.cfg.noisy_room,
-            partials: self.cfg.speech.local() && self.cfg.partials && !(live && self.cfg.wake),
+            partials: self.cfg.speech.local()
+                && self.cfg.partials
+                && !(live && self.filter_voice)
+                && !standby
+                && !(live && self.cfg.wake),
             mute_input: self.voice.mute_input.clone(),
         };
         thread::spawn(move || {
@@ -373,6 +411,9 @@ impl App {
         }
     }
     fn audio(&mut self, samples: Vec<i16>) {
+        if self.mode == Some(Mode::Live) && !self.accept_audio(&samples) {
+            return;
+        }
         if self.mode == Some(Mode::Dictate) && samples.len() == audio::DICTATION_LIMIT {
             self.voice.stop_partial();
             self.target = None;
@@ -651,7 +692,10 @@ impl App {
             && (self.mode != Some(Mode::Live) || self.headphones || self.cfg.speaker_mode)
         {
             let mute = self.voice.mute_input.clone();
-            if self.mode == Some(Mode::Live) && !self.headphones {
+            let echo = self.duplex_enabled().then(|| self.voice.echo.clone());
+            if echo.is_some() {
+                self.voice.last_spoken = Some((text.clone(), Instant::now()));
+            } else if self.mode == Some(Mode::Live) && !self.headphones {
                 mute.store(true, Ordering::Release);
                 self.level = 0.;
             }
@@ -668,7 +712,7 @@ impl App {
                 self.cfg.tts_volume,
             );
             thread::spawn(move || {
-                let r = desktop::speak(&text, &language, rate, volume, || {
+                let r = desktop::speak(&text, &language, rate, volume, echo.as_ref(), || {
                     stop.load(Ordering::Acquire) || gen.load(Ordering::Acquire) != id
                 });
                 mute.store(false, Ordering::Release);
@@ -738,7 +782,25 @@ impl App {
                 Event::SpeechStarted(id)
                     if self.capture_id == id && self.mode == Some(Mode::Live) =>
                 {
+                    // A random sound in standby must not cancel a response, open the
+                    // cloud path, or steal the next user turn.
+                    if self.voice.standby && self.voice.armed_until.is_none() {
+                        continue;
+                    }
+                    if !self.voice.standby && self.filter_voice && self.busy {
+                        // Wait for the voice check before interrupting an active reply.
+                        continue;
+                    }
+                    if let Some((_, at)) = self
+                        .voice
+                        .last_spoken
+                        .as_mut()
+                        .filter(|_| self.speech_stop.is_some())
+                    {
+                        *at = Instant::now();
+                    }
                     self.invalidate();
+                    self.output.clear();
                     self.voice.armed_phrase = self
                         .voice
                         .armed_until
@@ -767,6 +829,9 @@ impl App {
                 }
                 Event::Delta(id, t) if self.id() == id => self.output.push_str(&t),
                 Event::Spoken(id, msg) if self.id() == id && self.speech_stop.is_some() => {
+                    if let Some((_, at)) = self.voice.last_spoken.as_mut() {
+                        *at = Instant::now();
+                    }
                     self.speech_stop = None;
                     self.finish(&msg);
                 }
@@ -841,7 +906,12 @@ impl App {
         if let Some(deadline) = self.voice.armed_until {
             if Instant::now() >= deadline {
                 self.voice.armed_until = None;
-                self.status = "Жду «Окей, Кинни»".into();
+                self.status = if self.voice.standby {
+                    "Жду обращение · локально"
+                } else {
+                    "Жду «Окей, Кинни»"
+                }
+                .into();
             } else {
                 ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
             }

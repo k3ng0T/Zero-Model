@@ -116,7 +116,7 @@ impl eframe::App for App {
                             && ui
                                 .selectable_label(
                                     self.screen.open,
-                                    if self.screen.connected {
+                                    if self.screen.connected || self.screen.stream.is_some() {
                                         "Экран · вкл"
                                     } else {
                                         "Экран"
@@ -296,7 +296,7 @@ impl App {
                         .clicked(){self.start_standby()}
                 }
                 if self.speech_stop.is_some() && ui.button("Прервать озвучку").on_hover_text("Сохранить ответ и продолжить Live. Esc останавливает весь сеанс.").clicked(){self.stop_speaking()}
-                if ui.add_enabled(self.recording||self.busy,Button::new("Стоп · Esc")).clicked(){self.cancel()}
+                if ui.add_enabled(self.recording||self.busy||self.screen.connected||self.screen.stream.is_some(),Button::new("Стоп · Esc")).clicked(){self.cancel()}
             });
             if self.cfg.tts {
                 ui.add_enabled(!self.recording,Checkbox::new(&mut self.headphones,"Я в наушниках · озвучивать ответы в Live"))

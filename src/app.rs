@@ -516,6 +516,10 @@ impl App {
             self.see();
             return;
         }
+        if self.screen.stream.is_some() {
+            self.finish("Включён локальный просмотр. Для вопросов разрешите передачу экрана.");
+            return;
+        }
         if let Some(actions) = intent::plan(&self.transcript) {
             self.route_commands(actions, CommandSource::Local);
             return;
@@ -546,6 +550,10 @@ impl App {
         }));
     }
     fn route_commands(&mut self, actions: Vec<intent::Action>, source: CommandSource) {
+        if self.screen.connected || self.screen.stream.is_some() {
+            self.finish("Во время просмотра команды Windows отключены");
+            return;
+        }
         let window_action = actions.iter().any(intent::Action::needs_window);
         let preview = if self.mode != Some(Mode::Assistant) {
             Some("Предпросмотр · в Live команды не выполняются. Используйте «Ассистент».".into())
@@ -616,6 +624,10 @@ impl App {
         );
     }
     fn run_commands(&mut self, mut actions: Vec<intent::Action>, source: CommandSource) {
+        if self.screen.connected || self.screen.stream.is_some() {
+            self.finish("Во время просмотра команды Windows отключены");
+            return;
+        }
         let has_programs = actions.iter().any(|a| a.app_query().is_some());
         self.status = if has_programs {
             "Ищу приложения в Windows"
@@ -866,9 +878,7 @@ impl App {
                     self.finish(&t)
                 }
                 Event::Error(id, e) if self.id() == id => {
-                    self.screen.pending = None;
-                    self.screen.connected = false;
-                    self.screen.previous = None;
+                    self.screen.disconnect();
                     if self.config_open {
                         self.message = e.clone();
                         self.recording = false;
@@ -903,6 +913,7 @@ impl App {
                 _ => {}
             }
         }
+        self.poll_screen(ctx);
         if let Some(deadline) = self.voice.armed_until {
             if Instant::now() >= deadline {
                 self.voice.armed_until = None;
@@ -927,6 +938,7 @@ impl App {
         let watch = self.recording
             || self.busy
             || self.overlay
+            || self.screen.stream.is_some()
             || self.screen.connected
             || self.pending_commands.is_some();
         if watch != self.watching {

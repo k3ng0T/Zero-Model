@@ -53,13 +53,16 @@ fn sensitive(name: &str) -> bool {
     .iter()
     .any(|s| text.contains(s))
 }
-fn locate(uia: &IUIAutomation, source: &Source, step: &Step) -> Result<Control> {
+fn find_element(
+    uia: &IUIAutomation,
+    source: &Source,
+    name: &str,
+) -> Result<(IUIAutomationElement, RECT, RECT, String)> {
     source.validate()?;
     let Source::Window { handle, pid, .. } = source else {
         bail!("Нужно окно")
     };
     let hwnd = HWND(*handle as _);
-    let name = step.target().context("Нет имени элемента")?;
     ensure!(!sensitive(name), "Этот шаг нужно выполнить вручную");
     unsafe {
         let title = source.caption()?.context("Нужно окно")?;
@@ -72,7 +75,7 @@ fn locate(uia: &IUIAutomation, source: &Source, step: &Step) -> Result<Control> 
         let matches = root.FindAll(TreeScope_Descendants, &condition)?;
         ensure!(
             matches.Length()? == 1,
-            "Нет единственного элемента «{name}». Попробуйте режим подсказок."
+            "Нет единственного элемента «{name}». Уточните название."
         );
         let element = matches.GetElement(0)?;
         ensure!(
@@ -107,6 +110,21 @@ fn locate(uia: &IUIAutomation, source: &Source, step: &Step) -> Result<Control> 
                 && bounds.bottom <= rect.bottom,
             "Элемент вне окна"
         );
+        Ok((element, bounds, rect, title))
+    }
+}
+pub fn marker(source: &Source, name: &str) -> Result<(RECT, i32)> {
+    let _com = Com::init()?;
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+    let (element, bounds, _, _) = find_element(&uia, source, name)?;
+    let role = unsafe { element.CurrentControlType()? };
+    Ok((bounds, role.0))
+}
+fn locate(uia: &IUIAutomation, source: &Source, step: &Step) -> Result<Control> {
+    let name = step.target().context("Нет имени элемента")?;
+    let (element, bounds, rect, title) = find_element(uia, source, name)?;
+    unsafe {
         let role = element.CurrentControlType()?;
         let state = match step {
             Step::Press { .. } if role == UIA_ButtonControlTypeId => {
@@ -152,6 +170,12 @@ fn locate(uia: &IUIAutomation, source: &Source, step: &Step) -> Result<Control> 
     }
 }
 pub fn review(source: &Source, step: Step, job: &Job, frame: &Frame) -> Result<String> {
+    ensure!(
+        job.mode == crate::vision::Mode::Task
+            && source.is_window()
+            && frame.region == crate::capture::Region::full(frame.region.size),
+        "Действия доступны только в поручении для целого окна"
+    );
     let until = frame.time + Duration::from_secs(45);
     ensure!(
         job.active() && Instant::now() < until,

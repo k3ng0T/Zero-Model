@@ -6,6 +6,7 @@ mod capture;
 mod config;
 mod controls;
 mod desktop;
+mod guide;
 #[cfg_attr(test, allow(dead_code))]
 mod hotkeys;
 mod intent;

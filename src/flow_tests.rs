@@ -81,6 +81,80 @@ async fn drain(app: &mut App) {
     panic!("workflow did not finish: {}", app.status);
 }
 #[tokio::test]
+async fn dry_run_preview_does_not_grant_execution() {
+    let mut a = app();
+    let (port, request) = sequence(
+        200,
+        vec![reply_sse(
+            r#"{"action":"plan","steps":["Open Settings","Read the volume"]}"#,
+        )],
+    );
+    a.cfg.ollama_port = port;
+    a.screen.connected = true;
+    a.screen.mode = vision::Mode::DryRun;
+    a.allow = true;
+    a.mode = Some(Mode::Assistant);
+    vision_request(&a, vision::Mode::DryRun)
+        .advance(
+            || std::future::ready(Ok(capture::fixture(2))),
+            |_, _, _, _| panic!("Dry-run must never run an action"),
+        )
+        .await
+        .unwrap();
+    a.events(&a.bus.ctx.clone());
+    assert_eq!(a.output, "1. Open Settings\n2. Read the volume");
+    assert_eq!(request.join().unwrap().len(), 1);
+    for mode in [vision::Mode::Guide, vision::Mode::DryRun] {
+        a.screen.mode = mode;
+        let job = vision_request(&a, mode).job;
+        let fake = vision_request(&a, mode).source;
+        let err = crate::controls::review(
+            &fake,
+            vision::Step::Press { name: "OK".into() },
+            &job,
+            &capture::fixture(1),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("только в поручении"));
+        let (accept, mut receiver) = tokio::sync::oneshot::channel();
+        a.screen_update(
+            &a.bus.ctx.clone(),
+            vision::Update::Confirm(vision::Approval {
+                description: "blocked".into(),
+                accept,
+            }),
+        );
+        assert!(a.screen.pending.is_none());
+        assert_eq!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        a.run_commands(vec![], CommandSource::Local);
+        assert!(!a.busy && a.status.contains("отключены"));
+    }
+}
+
+#[tokio::test]
+async fn screen_consent_and_auto_updates_expire_on_cancel() {
+    let mut a = app();
+    a.screen.connected = true;
+    a.screen.continuous = true;
+    a.screen.follow = Some(vision::Follow::new(Instant::now()));
+    a.screen.selected = Some(vision_request(&a, vision::Mode::Guide).source);
+    let old = a.id();
+    a.cancel();
+    a.bus.send(Event::Screen(
+        old,
+        vision::Update::Picture(capture::fixture(1)),
+    ));
+    a.bus
+        .send(Event::Screen(old, vision::Update::Locate("Volume".into())));
+    a.events(&a.bus.ctx.clone());
+    assert!(!a.screen.connected && !a.screen.continuous && a.screen.follow.is_none());
+    assert!(a.screen.displayed.is_none() && a.screen.picture.is_none() && a.screen.guide.is_none());
+}
+
+#[tokio::test]
 async fn timing_is_scoped_to_one_operation() {
     let mut a = app();
     let ctx = a.bus.ctx.clone();
@@ -500,6 +574,7 @@ fn vision_request(a: &App, mode: vision::Mode) -> vision::Request {
         question: "Найди настройки".into(),
         previous: None,
         job: vision::Job {
+            mode,
             id: a.id(),
             generation: a.gen.clone(),
             bus: a.bus.clone(),
@@ -778,6 +853,7 @@ async fn multi_step_vision_uses_fresh_frames_and_separate_profile() {
 async fn approval_marks_the_target_only_on_the_current_frame() {
     let mut a = app();
     a.screen.connected = true;
+    a.screen.mode = vision::Mode::Task;
     let job = vision_request(&a, vision::Mode::Task).job;
     let (accept, mut rx) = tokio::sync::oneshot::channel();
     job.notify(vision::Update::Picture(capture::fixture(1)));

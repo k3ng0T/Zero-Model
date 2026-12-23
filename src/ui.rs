@@ -4,54 +4,46 @@ use crate::{
     Mode,
 };
 use eframe::egui::*;
+mod glass;
+use glass::*;
 mod screen;
 mod session;
 mod system;
-const BASE: Color32 = Color32::from_rgb(15, 19, 26);
-const PANEL: Color32 = Color32::from_rgb(26, 32, 43);
-const MINT: Color32 = Color32::from_rgb(112, 232, 202);
-const NOTE: Color32 = Color32::from_rgb(168, 181, 203);
-const WARN: Color32 = Color32::from_rgb(255, 192, 131);
-pub fn style(ctx: &Context) {
-    let mut style = (*ctx.style()).clone();
-    style.visuals = Visuals::dark();
-    style.visuals.panel_fill = BASE;
-    style.visuals.window_fill = PANEL;
-    style.visuals.selection.bg_fill = Color32::from_rgb(31, 86, 82);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(46, 56, 72);
-    style.visuals.override_text_color = Some(Color32::from_rgb(232, 239, 248));
-    style.spacing.item_spacing = vec2(9., 9.);
-    style.spacing.button_padding = vec2(12., 8.);
-    style.spacing.interact_size.y = 30.;
-    for kind in [TextStyle::Body, TextStyle::Button] {
-        style.text_styles.get_mut(&kind).unwrap().size = 15.;
-    }
-    ctx.set_style(style);
+#[cfg(test)]
+mod tests;
+pub use glass::style;
+
+#[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    General,
+    Speech,
+    Assistant,
+    Vision,
+    Live,
+    Keys,
+    Diagnostics,
 }
 pub(crate) fn voice_overlay_id() -> ViewportId {
     ViewportId::from_hash_of("voice")
 }
 fn card(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .corner_radius(12)
-        .fill(PANEL)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            draw(ui);
-        });
+    glass_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        draw(ui);
+    });
 }
 fn title(ui: &mut Ui, t: &str) {
-    ui.label(RichText::new(t).size(16.).strong().color(MINT));
+    ui.label(RichText::new(t).size(16.).strong().color(ACCENT));
 }
 fn hint(ui: &mut Ui, t: impl Into<String>) {
     ui.label(RichText::new(t).size(14.).color(NOTE));
 }
 fn main_button(ui: &mut Ui, label: &str) -> Response {
     ui.add(
-        Button::new(RichText::new(label).color(BASE).strong())
-            .fill(MINT)
-            .corner_radius(7),
+        Button::new(RichText::new(label).color(Color32::WHITE).strong())
+            .fill(ACCENT)
+            .corner_radius(16),
     )
 }
 fn key(ui: &mut Ui, label: &str, c: &mut char) {
@@ -81,77 +73,7 @@ impl eframe::App for App {
         }) {
             self.load_wav(path);
         }
-        CentralPanel::default()
-            .frame(Frame::new().fill(BASE).inner_margin(20))
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("zero").color(MINT).size(28.).strong());
-                    ui.label(RichText::new("model").size(28.).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(self.tray, Button::new("В трей"))
-                            .on_hover_text("Открыть снова — щелчок по значку Zero Model в трее")
-                            .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                        }
-                        if self.config_open {
-                            if ui.button("Назад").clicked() {
-                                self.cancel();
-                                self.config_open = false;
-                                self.services = Default::default();
-                            }
-                        } else if ui.button("Настройки").clicked() {
-                            self.cancel();
-                            self.draft = self.cfg.clone();
-                            self.models.clear();
-                            self.message.clear();
-                            self.config_open = true;
-                            self.refresh_devices();
-                        }
-                        if !self.config_open
-                            && ui.selectable_label(self.commands, "Команды").clicked()
-                        {
-                            self.commands = !self.commands
-                        }
-                        if !self.config_open
-                            && ui
-                                .selectable_label(
-                                    self.screen.open,
-                                    if self.screen.connected || self.screen.stream.is_some() {
-                                        "Экран · вкл"
-                                    } else {
-                                        "Экран"
-                                    },
-                                )
-                                .clicked()
-                        {
-                            self.screen.open = !self.screen.open;
-                            if self.screen.open {
-                                self.list_sources();
-                            } else {
-                                self.cancel();
-                                self.screen = Default::default();
-                            }
-                        }
-                    });
-                });
-                ui.add_space(5.);
-                if !self.warning.is_empty() {
-                    ui.colored_label(WARN, &self.warning);
-                }
-                ScrollArea::vertical()
-                    .id_salt(self.config_open)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.config_open {
-                            self.settings(ui)
-                        } else {
-                            self.home(ui)
-                        }
-                        ui.add_space(8.);
-                    });
-            });
+        self.interface(ctx);
         if self.overlay {
             let status = self.status.clone();
             let level = self.level;
@@ -181,13 +103,14 @@ impl eframe::App for App {
                 .with_mouse_passthrough(true);
             ctx.show_viewport_deferred(voice_overlay_id(), viewport, move |ctx, _| {
                 CentralPanel::default()
-                    .frame(Frame::new().fill(PANEL).inner_margin(13))
+                    .frame(Frame::new().fill(BASE).inner_margin(13))
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            title(ui, "ZERO");
+                            orb(ui, 26.);
+                            title(ui, "Kinny");
                             ui.add(Label::new(&status).truncate());
                         });
-                        ui.add(ProgressBar::new(level).fill(MINT).desired_height(4.));
+                        ui.add(ProgressBar::new(level).fill(ACCENT).desired_height(4.));
                         if !preview.is_empty() {
                             ui.label(&preview);
                         }
@@ -225,43 +148,201 @@ impl App {
             }
         });
     }
-    fn home(&mut self, ui: &mut Ui) {
-        self.client_panel(ui);
-        if self.groq_missing && self.cfg.uses_groq() {
-            ui.colored_label(
-                WARN,
-                "Groq · нужен ключ. Откройте «Настройки → Ключи API» и нажмите «Записать».",
+    fn interface(&mut self, ctx: &Context) {
+        CentralPanel::default()
+            .frame(Frame::new().fill(BASE))
+            .show(ctx, |ui| {
+                backdrop(ui);
+                let side = ((ui.available_width() - 736.) / 2.).max(16.);
+                let area = ui.max_rect().shrink2(vec2(side, 14.));
+                ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+                    self.header(ui);
+                    if !self.warning.is_empty() {
+                        ui.colored_label(WARN, &self.warning);
+                    }
+                    if self.config_open {
+                        self.settings_bar(ui);
+                    }
+                    ScrollArea::vertical()
+                        .id_salt((
+                            self.config_open,
+                            self.settings_tab,
+                            self.commands,
+                            self.screen.open,
+                        ))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(5.);
+                            if self.config_open {
+                                self.settings(ui)
+                            } else {
+                                self.home(ui)
+                            }
+                            ui.add_space(14.);
+                        });
+                });
+            });
+    }
+
+    fn open_settings(&mut self, tab: SettingsTab) {
+        self.cancel();
+        self.draft = self.cfg.clone();
+        self.models.clear();
+        self.message.clear();
+        self.config_open = true;
+        self.settings_tab = tab;
+        self.refresh_devices();
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            orb(ui, 32.);
+            ui.label(
+                RichText::new(if self.config_open {
+                    "Настройки"
+                } else {
+                    "Kinny"
+                })
+                .size(22.)
+                .color(INK),
             );
-        }
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                title(
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.config_open {
+                    if main_button(ui, "Сохранить").clicked() {
+                        self.save();
+                    }
+                    if ui
+                        .button("Назад")
+                        .on_hover_text("Выйти без сохранения настроек")
+                        .clicked()
+                    {
+                        self.cancel();
+                        self.config_open = false;
+                        self.status = "Готово".into();
+                        self.services = Default::default();
+                    }
+                    return;
+                }
+                if ui
+                    .add_enabled_ui(self.tray, |ui| pill(ui, Icon::Tray, "", false))
+                    .inner
+                    .on_hover_text("В трей · открыть снова по значку Zero Model")
+                    .clicked()
+                {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+                let connected = self.screen.connected || self.screen.stream.is_some();
+                let compact = ui.available_width() < if connected { 420. } else { 380. };
+                if pill(
                     ui,
-                    if self.mode == Some(Mode::Live) && self.recording {
-                        "LIVE"
+                    Icon::Settings,
+                    if compact { "" } else { "Настройки" },
+                    false,
+                )
+                .on_hover_text("Настройки")
+                .clicked()
+                {
+                    self.open_settings(self.settings_tab);
+                    return;
+                }
+                if pill(ui, Icon::Commands, "Команды", self.commands)
+                    .on_hover_text("Примеры команд Windows")
+                    .clicked()
+                {
+                    self.commands = !self.commands;
+                }
+                if pill(
+                    ui,
+                    Icon::Screen,
+                    if connected {
+                        "Экран · вкл"
                     } else {
-                        "ГОЛОС"
+                        "Экран"
                     },
-                );
-                ui.label(&self.status);
-                if let Some(t) = self.elapsed() {
-                    hint(ui, format!("{} мс", t.as_millis()));
+                    self.screen.open,
+                )
+                .on_hover_text("Выбрать окно или монитор. Закрытие панели отключит экран.")
+                .clicked()
+                {
+                    self.screen.open = !self.screen.open;
+                    if self.screen.open {
+                        self.list_sources();
+                    } else {
+                        self.cancel();
+                        self.screen = Default::default();
+                    }
                 }
             });
-            ui.add(ProgressBar::new(self.level).desired_height(5.).fill(MINT));
-            if let Some(t) = self.voice.metrics.filter(|_| !self.transcript.is_empty()) {
-                hint(
-                    ui,
-                    format!(
-                        "Аудио {:.1} с · распознавание {} мс",
-                        self.voice.duration.as_secs_f32(),
-                        t.as_millis()
-                    ),
-                );
-            }
-            if let Some(pcm) = &self.voice.imported {
-                hint(ui,format!("WAV · {:.1} с. Распознавание через {:?} / {}. Только в черновик. Облачный запрос может быть платным.",pcm.len() as f32/crate::audio::RATE as f32,self.cfg.speech,self.cfg.speech_model()));
-                ui.horizontal_wrapped(|ui| {
+        });
+        if !self.config_open && self.can_stop() {
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Стоп · Esc").color(WARN)).clicked() {
+                    self.cancel();
+                }
+                ui.add(Label::new(&self.status).truncate())
+                    .on_hover_text(&self.status);
+            });
+        }
+    }
+    fn can_stop(&self) -> bool {
+        self.recording
+            || self.busy
+            || self.screen.connected
+            || self.screen.stream.is_some()
+            || self.pending_commands.is_some()
+            || self.offered.is_some()
+            || self.speech_stop.is_some()
+    }
+    fn composer(&mut self, ui: &mut Ui) {
+        glass_frame()
+            .corner_radius(26)
+            .fill(frost(178))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let placeholder = if self.screen.connected {
+                        "Задайте вопрос по экрану…"
+                    } else if self.cfg.chat == Chat::Off {
+                        "Введите команду, например «Открой калькулятор»"
+                    } else {
+                        "Напишите вопрос или команду…"
+                    };
+                    let input = ui.add_sized(
+                        [ui.available_width() - 50., 38.],
+                        TextEdit::singleline(&mut self.input)
+                            .vertical_align(Align::Center)
+                            .frame(false)
+                            .font(FontId::proportional(18.))
+                            .hint_text(RichText::new(placeholder).size(17.).color(NOTE)),
+                    );
+                    let send = pill(ui, Icon::Send, "", true).on_hover_text("Отправить · Enter");
+                    if send.clicked()
+                        || input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        self.submit();
+                    }
+                });
+                ui.separator();
+                self.voice_controls(ui);
+                self.permissions(ui);
+            });
+        self.connections(ui);
+    }
+
+    fn voice_controls(&mut self, ui: &mut Ui) {
+        if let Some(t) = self.voice.metrics.filter(|_| !self.transcript.is_empty()) {
+            hint(
+                ui,
+                format!(
+                    "Аудио {:.1} с · распознавание {} мс",
+                    self.voice.duration.as_secs_f32(),
+                    t.as_millis()
+                ),
+            );
+        }
+        if let Some(pcm) = &self.voice.imported {
+            hint(ui,format!("WAV · {:.1} с. Распознавание через {:?} / {}. Только в черновик. Облачный запрос может быть платным.",pcm.len() as f32/crate::audio::RATE as f32,self.cfg.speech,self.cfg.speech_model()));
+            ui.horizontal_wrapped(|ui| {
                     if ui.button("Распознать WAV").on_hover_text("Передать выбранному распознавателю. Команды и автоматическая вставка отключены.").clicked() {
                         self.transcribe_file();
                     }
@@ -269,122 +350,171 @@ impl App {
                         self.cancel();
                     }
                 });
-            }
-            if !self.voice.partial.is_empty() {
-                hint(ui, format!("Предварительно · {}", self.voice.partial));
-            }
-            if self.voice.retry.is_some() && !self.busy {
-                ui.horizontal_wrapped(|ui| {
+        }
+        if !self.voice.partial.is_empty() {
+            hint(ui, format!("Предварительно · {}", self.voice.partial));
+        }
+        if self.voice.retry.is_some() && !self.busy {
+            ui.horizontal_wrapped(|ui| {
                     if ui.button("Повторить в черновик").on_hover_text("Повторно отправить последнюю запись выбранному распознавателю. Внешнее поле не изменится.").clicked() {
                         self.retry_dictation();
                     }
                     if ui.button("Забыть запись").clicked() { self.voice.retry = None; }
                 });
-            }
-            ui.horizontal_wrapped(|ui| {
+        }
+        ui.horizontal_wrapped(|ui| {
                 if self.recording && self.mode!=Some(Mode::Live){
                     if main_button(ui,"Закончить запись").clicked(){self.release()}
                 }else if !self.recording{
-                    if main_button(ui,"Диктовка")
-                        .on_hover_text("Записать в черновик. Для ввода в приложение удерживайте горячую клавишу. Для проверки перетащите сюда WAV PCM16.")
+                    if pill(ui,Icon::Mic,"Диктовка",false)
+                        .on_hover_text("Записать текст в черновик без команд. Можно перетащить WAV PCM16 в окно.")
                         .clicked(){self.start(Mode::Dictate,None)}
-                    if ui.button("Спросить").on_hover_text("Начать голосовую команду или вопрос").clicked(){self.start(Mode::Assistant,None)}
-                    if ui.button("Live · голос")
+                    if pill(ui,Icon::Chat,"Спросить",false).on_hover_text("Начать голосовую команду или вопрос").clicked(){self.start(Mode::Assistant,None)}
+                    if pill(ui,Icon::Live,"Live",false)
                         .on_hover_text("Слушает непрерывно. Каждая фраза после паузы передаётся выбранному сервису. Команды только в предпросмотре.")
                         .clicked(){self.start(Mode::Live,None)}
                     let ready=self.keyphrase.as_ref().is_some_and(|(mic,_)| *mic==self.cfg.microphone);
                     if ui.add_enabled(ready && !self.busy,Button::new("По имени"))
-                        .on_disabled_hover_text("Для активации откройте настройки микрофона и запишите два обращения.")
+                        .on_disabled_hover_text("Для активации откройте «Настройки → Речь» и запишите два обращения.")
                         .on_hover_text("Включить микрофон и отключить экран. Скажите обращение отдельно. Одна следующая фраза отправится выбранному распознавателю. Возможны ложные срабатывания. Esc выключает микрофон.")
                         .clicked(){self.start_standby()}
                 }
                 if self.speech_stop.is_some() && ui.button("Прервать озвучку").on_hover_text("Сохранить ответ и продолжить Live. Esc останавливает весь сеанс.").clicked(){self.stop_speaking()}
-                if ui.add_enabled(self.recording||self.busy||self.screen.connected||self.screen.stream.is_some(),Button::new("Стоп · Esc")).clicked(){self.cancel()}
+
             });
-            if self.cfg.tts || self.cfg.direct.provider != crate::realtime::Provider::Off {
-                ui.add_enabled(!self.recording,Checkbox::new(&mut self.headphones,"Я в наушниках · озвучивать ответы в Live"))
+        if self.cfg.tts || self.cfg.direct.provider != crate::realtime::Provider::Off {
+            ui.add_enabled(!self.recording,Checkbox::new(&mut self.headphones,"Я в наушниках · озвучивать ответы в Live"))
                     .on_hover_text("Динамики могут запустить повторное распознавание собственного ответа. Для разговора с перебиванием используйте наушники.");
-            }
-            if self
-                .keyphrase
-                .as_ref()
-                .is_some_and(|(mic, _)| *mic == self.cfg.microphone)
-            {
-                ui.add_enabled(!self.recording,Checkbox::new(&mut self.filter_voice,"Live · отсеивать голоса по образцу"))
+        }
+        if self
+            .keyphrase
+            .as_ref()
+            .is_some_and(|(mic, _)| *mic == self.cfg.microphone)
+        {
+            ui.add_enabled(!self.recording,Checkbox::new(&mut self.filter_voice,"Live · отсеивать голоса по образцу"))
                     .on_hover_text("Сравнивает высоту голоса до отправки фразы. Встречаются ошибки. Перебивание после конца фразы, предварительный текст выключен. В режиме «По имени» фильтр работает всегда.");
-            }
-            hint(ui,format!("Удерживайте Ctrl + Shift + {} для диктовки или Ctrl + Shift + {} для ассистента.",self.cfg.dictate_key,self.cfg.assistant_key));
-            if !self.live.direct {
-                hint(
-                    ui,
-                    format!(
-                        "Аудио  {:?}    ·    Чат  {}    ·    {}",
-                        self.cfg.speech,
-                        Chat::OPTIONS
-                            .iter()
-                            .find(|x| x.0 == self.cfg.chat)
-                            .map_or("выключен", |x| x.1),
-                        if self.screen.connected {
-                            "Экран подключён · Esc отключает"
-                        } else {
-                            "Экран не передаётся"
-                        }
-                    ),
-                );
-            }
-            if self.recording && self.mode == Some(Mode::Live) {
-                ui.colored_label(
+        }
+        if self.recording && self.mode == Some(Mode::Live) {
+            ui.colored_label(
                     WARN,
                     if self.live.direct {"Прямой Live · речь передаётся по мере произнесения. Для остановки нажмите Esc."}
                     else if self.voice.standby { "Микрофон открыт · обращение проверяется на ПК. После обращения одна фраза уходит на распознавание. Esc для выхода." }
                     else if self.cfg.wake { "Live · локально жду «Окей, Кинни» перед каждой просьбой. Esc завершает сеанс." }
                     else { "Микрофон открыт. Каждая фраза уходит на распознавание. Esc завершает сеанс." },
                 );
-            }
-        });
-        self.session_panel(ui);
+        }
+    }
+
+    fn permissions(&mut self, ui: &mut Ui) {
+        if !self.screen.connected {
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.allow,"Разрешить команды Windows на этот сеанс")
+                    .on_hover_text("Планы ИИ, цепочки до 4 шагов, громкость от 80%, включение звука, программы вне каталога и личные ярлыки требуют подтверждения. В Live доступен только предпросмотр.")
+                    .changed() {
+                    self.cancel();
+                }
+                if !self.allow || (self.recording && self.mode == Some(Mode::Live)) {
+                    hint(ui, "Только предпросмотр");
+                } else {
+                    ui.colored_label(WARN, "Локальные команды могут выполняться сразу");
+                }
+            });
+        }
+    }
+    fn connections(&mut self, ui: &mut Ui) {
+        if !self.live.direct {
+            let chat = Chat::OPTIONS
+                .iter()
+                .find(|x| x.0 == self.cfg.chat)
+                .map_or("выключен", |x| x.1);
+            let screen = if self.screen.connected {
+                "Экран подключён · Esc отключает"
+            } else if self.screen.stream.is_some() {
+                "Экран только на этом ПК"
+            } else {
+                "Экран не передаётся"
+            };
+            ui.vertical_centered(|ui| {
+                hint(
+                    ui,
+                    format!(
+                        "Речь · {:?}      Чат · {chat}      {screen}",
+                        self.cfg.speech
+                    ),
+                );
+            });
+        }
+        if !self.can_stop()
+            && self.cfg.chat == Chat::Off
+            && self.transcript.is_empty()
+            && ui
+                .link(
+                    RichText::new("Выбрать модель для вопросов")
+                        .color(ACCENT)
+                        .underline(),
+                )
+                .clicked()
+        {
+            self.open_settings(SettingsTab::Assistant);
+        }
+    }
+    fn home(&mut self, ui: &mut Ui) {
+        self.client_panel(ui);
+        if self.groq_missing && self.cfg.uses_groq() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(WARN, "Для работы с Groq нужен ключ.");
+                if ui
+                    .link(RichText::new("Открыть ключи API").color(ACCENT).underline())
+                    .clicked()
+                {
+                    self.open_settings(SettingsTab::Keys);
+                }
+            });
+        }
+        let idle = !self.commands
+            && !self.screen.open
+            && !self.board.open
+            && self.voice.imported.is_none()
+            && self.voice.retry.is_none()
+            && self.output.is_empty()
+            && self.transcript.is_empty()
+            && self.client.is_none()
+            && !self.can_stop()
+            && !self.live.paused;
+        if idle {
+            let room = ui.available_height();
+            ui.vertical_centered(|ui| {
+                ui.add_space(((room - 405.) * 0.38).clamp(0., 170.));
+                if room >= 395. {
+                    orb(ui, if room < 465. { 42. } else { 88. });
+                    ui.add_space(4.);
+                }
+                ui.label(
+                    RichText::new("Чем могу помочь?")
+                        .size(if room < 465. { 25. } else { 31. })
+                        .color(INK),
+                );
+                ui.add_space(if room < 465. { 0. } else { 10. });
+            });
+        }
+        if (!self.can_stop() && self.status != "Готово") || self.elapsed().is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&self.status).strong().color(ACCENT));
+                if let Some(t) = self.elapsed() {
+                    hint(ui, format!("{} мс", t.as_millis()));
+                }
+            });
+        }
+        if self.recording {
+            ui.add(ProgressBar::new(self.level).desired_height(6.).fill(ACCENT));
+        }
+        self.composer(ui);
         if self.screen.open {
             self.screen_panel(ui);
         }
-        card(ui, |ui| {
-            title(
-                ui,
-                if self.screen.connected {
-                    "ВОПРОС ПО ЭКРАНУ"
-                } else {
-                    "ЗАПРОС"
-                },
-            );
-            ui.horizontal(|ui| {
-                let input = ui.add_sized(
-                    [ui.available_width() - 106., 34.],
-                    TextEdit::singleline(&mut self.input).hint_text("Введите вопрос или команду…"),
-                );
-                if ui.button("Отправить").clicked()
-                    || input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-                {
-                    self.submit();
-                }
-            });
-            if !self.screen.connected {
-                if ui.checkbox(&mut self.allow,"Выполнять локальные команды Windows в этом сеансе").on_hover_text("Планы ИИ, цепочки до 4 шагов, громкость от 80%, включение звука, программы вне каталога и личные ярлыки требуют подтверждения. В Live доступен только предпросмотр.").changed() {
-                    self.cancel();
-                }
-                if !self.allow {
-                    hint(ui, "Сейчас только предпросмотр. Для выполнения включите команды перед запросом.");
-                } else if self.cfg.chat == Chat::Groq
-                    && matches!(self.cfg.chat_model(), GROQ_CHAT | GROQ_FAST)
-                {
-                    hint(ui, "Точные команды выполняются локально. Предложения Groq требуют подтверждения.");
-                }
-                if self.cfg.chat == Chat::Off && self.transcript.is_empty() {
-                    hint(ui, "Попробуйте «Открой калькулятор». Для вопросов откройте «Настройки → Ассистент» и выберите модель.");
-                }
-            }
-        });
         if self.pending_commands.is_some() {
             card(ui, |ui| {
-                title(ui, "ПОДТВЕРЖДЕНИЕ ДЕЙСТВИЙ");
+                title(ui, "Подтверждение действий");
                 ui.label(&self.output);
                 let mut ready = true;
                 if let Some(pending) = &mut self.pending_commands {
@@ -420,7 +550,7 @@ impl App {
         }
         if self.commands {
             card(ui, |ui| {
-                title(ui, "ЛОКАЛЬНЫЕ КОМАНДЫ");
+                title(ui, "Локальные команды");
                 hint(ui,"Нажмите на пример, чтобы заполнить строку. Для выполнения включите команды в этом сеансе. Live показывает только план.");
                 ui.horizontal(|ui| {
                     ui.add(
@@ -442,7 +572,7 @@ impl App {
                     if previous != tool.action.group() {
                         previous = tool.action.group();
                         ui.add_space(6.);
-                        ui.label(RichText::new(previous).color(MINT).strong());
+                        ui.label(RichText::new(previous).color(ACCENT).strong());
                     }
                     count += 1;
                     let (phrase, tip) = tool.example(self.cfg.english);
@@ -454,7 +584,7 @@ impl App {
                         }
                         ui.label(tip);
                         if tool.action.needs_window(){
-                            ui.colored_label(MINT,format!("Ctrl + Shift + {}",self.cfg.assistant_key))
+                            ui.colored_label(ACCENT,format!("Ctrl + Shift + {}",self.cfg.assistant_key))
                                 .on_hover_text("Только голосом из исходного окна. Введённый текст покажет предпросмотр.");
                         }else if tool.action.confirmation(){
                             ui.colored_label(WARN,"Подтверждение");
@@ -471,18 +601,25 @@ impl App {
                 );
             });
         }
+        let priority = self.recording
+            || self.live.paused
+            || self.offered.is_some()
+            || self.live_preview.is_some();
+        if priority {
+            self.session_panel(ui);
+        }
         if !self.transcript.is_empty() || !self.output.is_empty() {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     title(
                         ui,
                         if self.mode == Some(Mode::Dictate) {
-                            "ЧЕРНОВИК"
+                            "Черновик"
                         } else {
-                            "ВЫ"
+                            "Вы"
                         },
                     );
-                    if ui.small_button("Скопировать текст").clicked() {
+                    if ui.button("Скопировать текст").clicked() {
                         ui.ctx().copy_text(self.transcript.clone());
                     }
                 });
@@ -499,8 +636,8 @@ impl App {
                 if !self.output.is_empty() {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        title(ui, "KINNY");
-                        if ui.small_button("Скопировать ответ").clicked() {
+                        title(ui, "Kinny");
+                        if ui.button("Скопировать ответ").clicked() {
                             ui.ctx().copy_text(self.output.clone());
                         }
                     });
@@ -508,30 +645,40 @@ impl App {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            let messages = if self.live.direct {
-                self.live.direct_history.len()
-            } else if self.screen.connected {
-                self.screen.previous.as_ref().map_or(0, Vec::len)
-            } else {
-                self.history.len()
-            };
-            hint(ui, format!("В памяти диалога · {messages}"));
-            if ui.small_button("Очистить").clicked() {
-                self.cancel();
-                self.history.clear();
-                self.board.active_mut().last = None;
-                self.transcript.clear();
-                self.output.clear();
-                self.input.clear();
-            }
-        });
+        if !self.history.is_empty()
+            || !self.transcript.is_empty()
+            || !self.output.is_empty()
+            || self.screen.connected
+            || self.live.direct
+        {
+            ui.horizontal_wrapped(|ui| {
+                let messages = if self.live.direct {
+                    self.live.direct_history.len()
+                } else if self.screen.connected {
+                    self.screen.previous.as_ref().map_or(0, Vec::len)
+                } else {
+                    self.history.len()
+                };
+                hint(ui, format!("В памяти диалога · {messages}"));
+                if ui.small_button("Очистить").clicked() {
+                    self.cancel();
+                    self.history.clear();
+                    self.board.active_mut().last = None;
+                    self.transcript.clear();
+                    self.output.clear();
+                    self.input.clear();
+                }
+            });
+        }
+        if !priority {
+            self.session_panel(ui);
+        }
+        if idle {
+            ui.vertical_centered(|ui| hint(ui,format!("Удерживайте Ctrl + Shift + {} для диктовки или Ctrl + Shift + {} для вопроса",self.cfg.dictate_key,self.cfg.assistant_key)));
+        }
     }
-    fn settings(&mut self, ui: &mut Ui) {
+    fn settings_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if main_button(ui, "Сохранить").clicked() {
-                self.save();
-            }
             if ui
                 .checkbox(&mut self.draft.offline, "Только локальные серверы")
                 .on_hover_text(
@@ -557,9 +704,40 @@ impl App {
                 }
             }
         });
-        card(ui, |ui| {
-            title(ui, "ПРОФИЛЬ ДЛЯ ИГР");
-            ui.horizontal_wrapped(|ui| {
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4., 4.);
+            ui.spacing_mut().button_padding =
+                vec2(if ui.available_width() < 580. { 7. } else { 13. }, 6.);
+            for (tab, label) in [
+                (SettingsTab::General, "Общие"),
+                (SettingsTab::Speech, "Речь"),
+                (SettingsTab::Assistant, "Ассистент"),
+                (SettingsTab::Vision, "Зрение"),
+                (SettingsTab::Live, "Live"),
+                (SettingsTab::Keys, "Ключи API"),
+                (SettingsTab::Diagnostics, "Диагностика"),
+            ] {
+                let button = if self.settings_tab == tab {
+                    Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT)
+                } else {
+                    Button::new(label)
+                };
+                if ui.add(button.corner_radius(16)).clicked() {
+                    self.settings_tab = tab;
+                }
+            }
+        });
+        if !self.message.is_empty() {
+            ui.colored_label(WARN, &self.message);
+        }
+    }
+    fn settings(&mut self, ui: &mut Ui) {
+        match self.settings_tab {
+            SettingsTab::General => {
+                card(ui, |ui| {
+                    title(ui, "Профиль для игр");
+                    ui.horizontal_wrapped(|ui| {
                 if ui.button("Выбрать Groq")
                     .on_hover_text("Разрешить облако для речи, чата и отдельно подключаемого экрана. Отключить локальные подсказки во время речи и ожидание «Окей, Кинни».")
                     .clicked()
@@ -577,15 +755,27 @@ impl App {
                     self.fetch_models(false);
                 }
             });
-            hint(ui, "Whisper Turbo для речи, GPT-OSS 120B для чата, Qwen для экрана. Groq получает аудио и запросы при использовании. Экран подключается отдельно. Действуют лимиты вашего тарифа.");
-        });
-        if !self.message.is_empty() {
-            ui.colored_label(WARN, &self.message);
+                    hint(ui, "Whisper Turbo для речи, GPT-OSS 120B для чата, Qwen для экрана. Groq получает аудио и запросы при использовании. Экран подключается отдельно. Действуют лимиты вашего тарифа.");
+                });
+                card(ui, |ui| {
+                    title(ui, "Горячие клавиши");
+                    ui.horizontal_wrapped(|ui| {
+                        key(ui, "Диктовка", &mut self.draft.dictate_key);
+                        key(ui, "Ассистент", &mut self.draft.assistant_key);
+                    });
+                });
+            }
+            SettingsTab::Speech => self.speech_settings(ui),
+            SettingsTab::Assistant => self.assistant_settings(ui),
+            SettingsTab::Vision => self.vision_settings(ui),
+            SettingsTab::Live => self.session_settings(ui),
+            SettingsTab::Keys => self.key_settings(ui),
+            SettingsTab::Diagnostics => self.system_panel(ui),
         }
-        self.system_panel(ui);
-        self.key_settings(ui);
-        self.session_settings(ui);
-        if self.draft.chat == Chat::Qwen || self.draft.vision_provider == Chat::Qwen {
+        if (self.settings_tab == SettingsTab::Assistant && self.draft.chat == Chat::Qwen)
+            || (self.settings_tab == SettingsTab::Vision
+                && self.draft.vision_provider == Chat::Qwen)
+        {
             ui.label("Qwen · пространство Сингапура для чата, экрана и Live");
             ui.add(
                 TextEdit::singleline(&mut self.draft.direct.workspace)
@@ -593,10 +783,12 @@ impl App {
                     .hint_text("ID пространства"),
             );
         }
+    }
+    fn speech_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            title(ui, "РАСПОЗНАВАНИЕ РЕЧИ");
+            title(ui, "Распознавание речи");
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(!self.draft.offline, |ui| {
+                if !self.draft.offline {
                     ui.selectable_value(&mut self.draft.speech, Speech::Groq, "Groq");
                     ui.selectable_value(&mut self.draft.speech, Speech::OpenRouter, "OpenRouter");
                     ui.selectable_value(
@@ -609,7 +801,7 @@ impl App {
                         Speech::Gemini,
                         "Gemini · эксперимент",
                     );
-                });
+                }
                 ui.selectable_value(
                     &mut self.draft.speech,
                     Speech::Whisper,
@@ -668,9 +860,6 @@ impl App {
                 if ui.add_enabled(!self.busy,Button::new("Проверить аудиомодель")).on_hover_text("Проверить возможности установленной модели через локальный API. Запись не требуется.").clicked(){
                     self.check_audio_model();
                 }
-                if !self.message.is_empty() && !self.recording && self.voice.sample.is_none() {
-                    hint(ui, &self.message);
-                }
             } else if self.draft.speech == Speech::Local {
                 hint(ui,"Свой сервер на 127.0.0.1 с /v1/audio/transcriptions. Порт общий с Local для чата и экрана.");
             } else {
@@ -706,6 +895,7 @@ impl App {
             ui.horizontal(|ui| {
                 ComboBox::from_id_salt("mic")
                     .width(320.)
+                    .truncate()
                     .selected_text(if self.draft.microphone.is_empty() {
                         "Системный микрофон"
                     } else {
@@ -743,7 +933,11 @@ impl App {
                     self.microphone_test();
                 }
                 if self.recording {
-                    ui.add(ProgressBar::new(self.level).desired_width(180.).fill(MINT));
+                    ui.add(
+                        ProgressBar::new(self.level)
+                            .desired_width(180.)
+                            .fill(ACCENT),
+                    );
                     if ui.button("Стоп").clicked() {
                         self.cancel();
                         self.message = "Проба отменена".into();
@@ -756,11 +950,9 @@ impl App {
                     self.play_sample();
                 }
             });
-            if self.recording || self.voice.sample.is_some() {
-                hint(ui, &self.message);
-            }
-            ui.separator();
-            title(ui, "ОБРАЩЕНИЕ ПО ИМЕНИ");
+        });
+        card(ui, |ui| {
+            title(ui, "Обращение по имени");
             hint(ui, "Нажмите «Проверить микрофон». За 5 секунд дважды скажите «Кинни» одинаково с паузой около секунды. Затем нажмите «Запомнить обращение» и сохраните настройки.");
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!self.busy && self.voice.sample.is_some(), Button::new("Запомнить обращение"))
@@ -778,13 +970,14 @@ impl App {
                 .is_some_and(|(mic, _)| *mic == self.draft.microphone)
             {
                 ui.colored_label(
-                    MINT,
+                    ACCENT,
                     "Образец готов · на главном экране доступна кнопка «По имени»",
                 );
             }
             hint(ui, "Обращение произносится отдельно. Дождитесь статуса «Слушаю одну фразу». При совпадении следующая реплика может уйти в облако. Сходство голосов не гарантирует, кто говорит.");
-            ui.separator();
-            title(ui, "ГОЛОС И НАГРУЗКА");
+        });
+        card(ui, |ui| {
+            title(ui, "Голос и нагрузка");
             self.power_settings(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Пауза в конце фразы");
@@ -805,8 +998,10 @@ impl App {
                 ui.checkbox(&mut self.draft.wake,"Live · ждать «Окей, Кинни»").on_hover_text("Запустите Live. Локальный сервер распознаёт каждую фразу. В чат и зрение попадёт только запрос после обращения. Можно сказать OK Kinny. Предварительный текст в этом режиме выключен.");
             }
         });
+    }
+    fn assistant_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            title(ui, "АССИСТЕНТ");
+            title(ui, "Ассистент");
             let old = self.draft.chat;
             ui.horizontal_wrapped(|ui| {
                 for (kind, title) in [(Chat::Off, "Выкл.")].into_iter().chain(Chat::OPTIONS) {
@@ -921,22 +1116,12 @@ impl App {
                     });
             }
         });
-        self.vision_settings(ui);
-        card(ui, |ui| {
-            title(ui, "ГОРЯЧИЕ КЛАВИШИ");
-            ui.horizontal_wrapped(|ui| {
-                key(ui, "Диктовка", &mut self.draft.dictate_key);
-                key(ui, "Ассистент", &mut self.draft.assistant_key);
-            });
-        });
-        if ui.button("Сохранить настройки").clicked() {
-            self.save()
-        }
     }
     fn key_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            title(ui, "КЛЮЧИ API");
+            title(ui, "Ключи API");
             hint(ui,"Запись и удаление действуют сразу. Ключи хранятся в диспетчере учётных данных Windows. Также поддерживаются переменные среды.");
+            let field_width = (ui.available_width() - 320.).clamp(140., 340.);
             for (i, label, service) in [
                 (0, "Groq", Service::Groq),
                 (1, "OpenRouter", Service::OpenRouter),
@@ -948,12 +1133,15 @@ impl App {
                 (7, "Vercel", Service::Vercel),
             ] {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(label);
+                    ui.allocate_ui(vec2(100., 32.), |ui| {
+                        ui.set_min_width(100.);
+                        ui.label(label);
+                    });
                     let key = &mut self.services[i];
                     ui.add(
                         TextEdit::singleline(key)
                             .password(true)
-                            .desired_width(200.)
+                            .desired_width(field_width)
                             .hint_text("Новый ключ"),
                     );
                     if ui.button("Записать").clicked() {

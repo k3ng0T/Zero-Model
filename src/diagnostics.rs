@@ -53,7 +53,6 @@ pub struct Metrics {
     bytes: u64,
     pub sample: Option<Sample>,
     pub cpu: Option<f64>,
-    pub open: bool,
 }
 
 pub struct Sample {

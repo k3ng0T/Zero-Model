@@ -4,7 +4,7 @@ use crate::vision::Mode as ScreenMode;
 impl App {
     pub(super) fn vision_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            title(ui, "ЗРЕНИЕ");
+            title(ui, "Зрение");
             hint(ui,"Для экрана нужна модель с поддержкой изображений. Можно выбрать её отдельно от обычного чата.");
             let old = self.draft.vision_provider;
             ui.horizontal_wrapped(|ui| {
@@ -80,9 +80,6 @@ impl App {
                     self.test_vision(profile);
                 }
             }
-            if !self.message.is_empty() {
-                ui.colored_label(WARN, &self.message);
-            }
         });
     }
     pub(super) fn screen_panel(&mut self, ui: &mut Ui) {
@@ -101,9 +98,9 @@ impl App {
                     title(
                         ui,
                         if connected {
-                            "ЭКРАН ПОДКЛЮЧЁН"
+                            "Экран подключён"
                         } else {
-                            "ТОЛЬКО НА ЭТОМ ПК"
+                            "Только на этом ПК"
                         },
                     );
                     if ui.button("Отключить · Esc").clicked() {
@@ -156,7 +153,7 @@ impl App {
                     hint(ui, note)
                 }
             } else {
-                title(ui, "ОКНО ИЛИ МОНИТОР");
+                title(ui, "Окно или монитор");
                 ui.add_enabled_ui(!self.busy&&!self.recording,|ui|{
                     ui.horizontal_wrapped(|ui|{
                         let old=self.screen.selected.clone();
@@ -179,7 +176,7 @@ impl App {
                     if let Some(area)=self.screen.region{
                         let [x,y,r,b]=area.edges;
                         ui.horizontal_wrapped(|ui|{
-                            ui.colored_label(MINT,format!("Область {} × {} от ({x}, {y})",r-x,b-y));
+                            ui.colored_label(ACCENT,format!("Область {} × {} от ({x}, {y})",r-x,b-y));
                             if ui.button("Весь источник").clicked(){
                                 self.cancel();
                                 self.screen.region=None;
@@ -263,8 +260,8 @@ impl App {
                     ui.painter()
                         .circle_stroke(pos, 10., Stroke::new(6.0_f32, BASE));
                     ui.painter()
-                        .circle_stroke(pos, 10., Stroke::new(3.0_f32, MINT));
-                    ui.painter().circle_filled(pos, 2., MINT);
+                        .circle_stroke(pos, 10., Stroke::new(3.0_f32, ACCENT));
+                    ui.painter().circle_filled(pos, 2., ACCENT);
                 }
                 if self.screen.cropping {
                     let rect = response.rect;
@@ -279,12 +276,12 @@ impl App {
                             ui.painter().rect_filled(
                                 area,
                                 2.,
-                                Color32::from_rgba_unmultiplied(112, 232, 202, 60),
+                                Color32::from_rgba_unmultiplied(54, 82, 196, 60),
                             );
                             ui.painter().rect_stroke(
                                 area,
                                 2.,
-                                Stroke::new(2.0_f32, MINT),
+                                Stroke::new(2.0_f32, ACCENT),
                                 StrokeKind::Inside,
                             );
                             if response.drag_stopped() {

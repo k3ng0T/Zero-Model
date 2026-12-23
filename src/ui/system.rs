@@ -86,12 +86,8 @@ impl App {
         hint(ui,format!("Свой процесс Whisper освобождается через {} с простоя. Профиль не меняет модель и качество итогового распознавания.",crate::whisper::idle(power).as_secs()));
     }
     pub(super) fn system_panel(&mut self, ui: &mut Ui) {
-        if ui.toggle_value(&mut self.metrics.open,"Диагностика и память").on_hover_text("Проверки конфигурации без обращения к сервисам. Обезличенные метрики за текущий сеанс.").clicked(){self.message.clear()}
-        if !self.metrics.open {
-            return;
-        }
         card(ui, |ui| {
-            title(ui, "ТЕКУЩИЙ ПРОФИЛЬ");
+            title(ui, "Диагностика и память");
             let s = &self.cfg;
             let vision = s.for_screen();
             ui.label(format!(
@@ -137,7 +133,7 @@ impl App {
                 if ui.button("Экспорт JSON").on_hover_text("Локальный файл в %LOCALAPPDATA%\\ZeroModel\\metrics. Только агрегаты и профиль нагрузки.").clicked(){
                     self.message=match self.metrics.export(self.cfg.power()){Ok(path)=>format!("Отчёт сохранён · {}",path.display()),Err(e)=>e.to_string()};
                 }
-                if ui.button("Сбросить замеры").clicked(){self.metrics=Default::default();self.metrics.open=true;}
+                if ui.button("Сбросить замеры").clicked(){self.metrics=Default::default();}
             });
             hint(ui,"До 256 последних замеров каждого вида. Сохранение настроек начинает новую серию. Данные не включают текст, ключи, звук, имена окон и кадры.");
             let mut models = vec![];

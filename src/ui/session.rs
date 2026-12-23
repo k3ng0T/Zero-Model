@@ -7,12 +7,22 @@ use crate::{
 impl App {
     pub(super) fn session_panel(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            ui.horizontal_wrapped(|ui|{
-                ui.toggle_value(&mut self.board.open,"Задачи и заметки");
-                ui.label(RichText::new(&self.board.active().name).color(MINT));
-                if ui.checkbox(&mut self.dnd,"Не беспокоить").on_hover_text("Приостанавливает Live и обращение по имени. Удержание горячих клавиш остаётся доступно.").changed() && self.dnd && self.mode==Some(Mode::Live){
-                    self.pause_live("Не беспокоить")
+            ui.horizontal(|ui| {
+                let label = if self.board.open { "Скрыть задачи" } else { "Задачи и заметки" };
+                if ui.add(Button::new(label).selected(self.board.open).corner_radius(16)).clicked() {
+                    self.board.open = !self.board.open;
                 }
+                let name = &self.board.active().name;
+                ui.allocate_ui(vec2(ui.available_width() - 150., 32.), |ui| {
+                    ui.add(Label::new(RichText::new(name).color(ACCENT)).truncate()).on_hover_text(name);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let dnd = ui.checkbox(&mut self.dnd, "Не беспокоить")
+                        .on_hover_text("Приостанавливает Live и обращение по имени. Горячие клавиши остаются доступны.");
+                    if dnd.changed() && self.dnd && self.mode == Some(Mode::Live) {
+                        self.pause_live("Не беспокоить")
+                    }
+                });
             });
             if self.mode == Some(Mode::Live) && self.recording {
                 ui.horizontal_wrapped(|ui|{
@@ -196,7 +206,7 @@ impl App {
         );
         ui.add_enabled(!self.busy && !self.recording,Checkbox::new(&mut self.board.share,"Добавлять цель, ограничения и оставшиеся шаги к вопросам")).on_hover_text("Эти три поля получат выбранные чат, зрение или прямой Live. Заметки и сценарии не передаются.");
         ui.separator();
-        title(ui, "СЦЕНАРИИ КОМАНД");
+        title(ui, "Сценарии команд");
         hint(ui,"До четырёх локальных команд, например «Открой Блокнот и поставь громкость 35». На каждый запуск нужно подтверждение.");
         ui.horizontal_wrapped(|ui| {
             ui.add(
@@ -261,7 +271,7 @@ impl App {
     }
     pub(super) fn session_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            title(ui, "LIVE · СЕАНС");
+            title(ui, "Live · сеанс");
             ui.add(Slider::new(&mut self.draft.live_minutes, 1..=180).text("Минут на сеанс"));
             ui.add(Slider::new(&mut self.draft.live_turns, 1..=300).text("Реплик на сеанс"));
             hint(ui,"Обычный Live использует выбранные речь, чат и зрение. Прямой Live работает отдельно по WebSocket, без локального распознавания и инструментов.");

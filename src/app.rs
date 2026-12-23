@@ -35,6 +35,7 @@ pub struct App {
     pub cfg: Settings,
     pub draft: Settings,
     pub config_open: bool,
+    pub settings_tab: crate::ui::SettingsTab,
     pub services: [String; 8],
     pub board: crate::session::Board,
     pub live: crate::session::Live,
@@ -138,6 +139,7 @@ impl App {
             draft: cfg.clone(),
             cfg,
             config_open: false,
+            settings_tab: Default::default(),
             services: Default::default(),
             board: if cfg!(test) {
                 Default::default()
@@ -691,14 +693,14 @@ impl App {
         }
         let window_action = actions.iter().any(intent::Action::needs_window);
         let preview = if self.mode != Some(Mode::Assistant) {
-            Some("Предпросмотр · в Live команды не выполняются. Используйте «Ассистент».".into())
+            Some("Предпросмотр · в Live команды не выполняются. Используйте «Спросить».".into())
         } else if window_action
             && (self.command_target.is_none() || matches!(source, CommandSource::Model))
         {
             // Bringing the approval window to the foreground would invalidate this target.
             Some(format!("Предпросмотр · произнесите точную команду из каталога через Ctrl + Shift + {} в исходном окне с разрешёнными командами.", self.cfg.assistant_key))
         } else if !self.command_permission() {
-            Some("Предпросмотр · включите «Выполнять локальные команды Windows в этом сеансе» и повторите запрос.".into())
+            Some("Предпросмотр · включите «Разрешить команды Windows на этот сеанс» и повторите запрос.".into())
         } else {
             None
         };

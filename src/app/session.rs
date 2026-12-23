@@ -112,7 +112,8 @@ impl App {
         self.input = request;
         self.output.clear();
         self.status =
-            "Проверьте текст. Заново разрешите передачу окна и нажмите «Отправить».".into();
+            "Проверьте текст. Заново разрешите передачу окна и нажмите стрелку ↑ в поле запроса."
+                .into();
     }
     pub fn accept_guide(&mut self) {
         let Some((source, deadline)) = self.offered.take() else {

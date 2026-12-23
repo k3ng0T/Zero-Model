@@ -13,6 +13,8 @@ mod system;
 mod tests;
 pub use glass::style;
 
+const APP_NAME: &str = "Zero Model";
+
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     #[default]
@@ -42,8 +44,8 @@ fn hint(ui: &mut Ui, t: impl Into<String>) {
 fn main_button(ui: &mut Ui, label: &str) -> Response {
     ui.add(
         Button::new(RichText::new(label).color(Color32::WHITE).strong())
-            .fill(ACCENT)
-            .corner_radius(16),
+            .fill(PRIMARY)
+            .corner_radius(10),
     )
 }
 fn key(ui: &mut Ui, label: &str, c: &mut char) {
@@ -107,7 +109,7 @@ impl eframe::App for App {
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             orb(ui, 26.);
-                            title(ui, "Kinny");
+                            title(ui, APP_NAME);
                             ui.add(Label::new(&status).truncate());
                         });
                         ui.add(ProgressBar::new(level).fill(ACCENT).desired_height(4.));
@@ -196,14 +198,14 @@ impl App {
 
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            orb(ui, 32.);
+            orb(ui, 29.);
             ui.label(
                 RichText::new(if self.config_open {
                     "Настройки"
                 } else {
-                    "Kinny"
+                    APP_NAME
                 })
-                .size(22.)
+                .size(20.)
                 .color(INK),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -232,7 +234,7 @@ impl App {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
                 }
                 let connected = self.screen.connected || self.screen.stream.is_some();
-                let compact = ui.available_width() < if connected { 420. } else { 380. };
+                let compact = ui.available_width() < if connected { 367. } else { 332. };
                 if pill(
                     ui,
                     Icon::Settings,
@@ -308,7 +310,10 @@ impl App {
                         "Напишите вопрос или команду…"
                     };
                     let input = ui.add_sized(
-                        [ui.available_width() - 50., 38.],
+                        [
+                            ui.available_width() - BUTTON_HEIGHT - ui.spacing().item_spacing.x,
+                            38.,
+                        ],
                         TextEdit::singleline(&mut self.input)
                             .vertical_align(Align::Center)
                             .frame(false)
@@ -708,7 +713,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4., 4.);
             ui.spacing_mut().button_padding =
-                vec2(if ui.available_width() < 580. { 7. } else { 13. }, 6.);
+                vec2(if ui.available_width() < 580. { 7. } else { 11. }, 5.);
             for (tab, label) in [
                 (SettingsTab::General, "Общие"),
                 (SettingsTab::Speech, "Речь"),
@@ -719,11 +724,11 @@ impl App {
                 (SettingsTab::Diagnostics, "Диагностика"),
             ] {
                 let button = if self.settings_tab == tab {
-                    Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT)
+                    Button::new(RichText::new(label).color(Color32::WHITE)).fill(PRIMARY)
                 } else {
                     Button::new(label)
                 };
-                if ui.add(button.corner_radius(16)).clicked() {
+                if ui.add(button.corner_radius(10)).clicked() {
                     self.settings_tab = tab;
                 }
             }

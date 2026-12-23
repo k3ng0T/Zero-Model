@@ -52,7 +52,8 @@ async fn home_and_settings_fit_and_keep_draft() {
         let (mut app, ctx) = fixture();
         let frame = render(&mut app, &ctx, size, vec![]);
         for label in [
-            "Kinny",
+            "Zero Model",
+            "Настройки",
             "Команды",
             "Экран",
             "Диктовка",
@@ -62,6 +63,7 @@ async fn home_and_settings_fit_and_keep_draft() {
         ] {
             visible(&frame, label);
         }
+        assert!(visible(&frame, "Zero Model").right() < visible(&frame, "Экран").left());
         app.recording = true;
         app.mode = Some(Mode::Dictate);
         let frame = render(&mut app, &ctx, size, vec![]);

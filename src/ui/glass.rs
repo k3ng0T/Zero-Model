@@ -5,6 +5,8 @@ pub(super) const INK: Color32 = Color32::from_rgb(32, 43, 73);
 pub(super) const ACCENT: Color32 = Color32::from_rgb(54, 82, 196);
 pub(super) const NOTE: Color32 = Color32::from_rgb(75, 91, 122);
 pub(super) const WARN: Color32 = Color32::from_rgb(153, 64, 19);
+pub(super) const BUTTON_HEIGHT: f32 = 34.;
+pub(super) const PRIMARY: Color32 = Color32::from_rgb(78, 99, 129);
 const EDGE: Color32 = Color32::from_rgb(187, 203, 228);
 
 pub(super) fn frost(alpha: u8) -> Color32 {
@@ -20,31 +22,30 @@ pub fn style(ctx: &Context) {
     v.panel_fill = BASE;
     v.window_fill = Color32::from_rgb(249, 251, 255);
     v.extreme_bg_color = frost(210);
-    v.selection.bg_fill = Color32::from_rgb(197, 218, 255);
+    v.selection.bg_fill = Color32::from_rgb(209, 223, 240);
     v.selection.stroke = Stroke::new(1.5_f32, ACCENT);
     v.override_text_color = Some(INK);
     v.interact_cursor = Some(CursorIcon::PointingHand);
     let w = &mut v.widgets;
     w.noninteractive.bg_stroke = Stroke::new(1.0_f32, EDGE);
     w.noninteractive.fg_stroke.color = INK;
-    w.inactive.weak_bg_fill = Color32::from_rgb(238, 244, 255);
+    w.inactive.weak_bg_fill = Color32::from_rgb(240, 244, 249);
     w.inactive.bg_fill = Color32::WHITE;
-    w.hovered.weak_bg_fill = Color32::from_rgb(219, 231, 255);
+    w.hovered.weak_bg_fill = Color32::from_rgb(226, 234, 244);
     w.active.weak_bg_fill = v.selection.bg_fill;
     for widget in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-        widget.corner_radius = 12.into();
+        widget.corner_radius = 10.into();
         widget.fg_stroke = Stroke::new(1.6_f32, ACCENT);
         widget.bg_stroke = Stroke::new(1.0_f32, EDGE);
     }
-    w.inactive.bg_stroke.color = Color32::from_rgb(161, 180, 210);
-    w.hovered.bg_stroke.color = ACCENT;
-    w.active.bg_stroke.color = ACCENT;
+    w.inactive.bg_stroke.color = Color32::from_black_alpha(28);
+    w.hovered.bg_stroke.color = Color32::from_rgb(154, 171, 191);
+    w.active.bg_stroke.color = PRIMARY;
     style.spacing.item_spacing = vec2(8., 9.);
-    style.spacing.button_padding = vec2(12., 7.);
-    style.spacing.interact_size.y = 32.;
-    for kind in [TextStyle::Body, TextStyle::Button] {
-        style.text_styles.get_mut(&kind).unwrap().size = 15.;
-    }
+    style.spacing.button_padding = vec2(10., 6.);
+    style.spacing.interact_size.y = 29.;
+    style.text_styles.get_mut(&TextStyle::Body).unwrap().size = 15.;
+    style.text_styles.get_mut(&TextStyle::Button).unwrap().size = 14.;
     ctx.set_style(style);
 }
 
@@ -169,8 +170,8 @@ pub(super) enum Icon {
 
 impl Icon {
     fn paint(self, p: &Painter, center: Pos2, color: Color32) {
-        let stroke = Stroke::new(1.65_f32, color);
-        let at = |x, y| center + vec2(x, y);
+        let stroke = Stroke::new(1.45_f32, color);
+        let at = |x, y| center + vec2(x, y) * 0.9;
         let line = |a, b| {
             p.line_segment([a, b], stroke);
         };
@@ -236,15 +237,15 @@ impl Icon {
 }
 
 pub(super) fn pill(ui: &mut Ui, icon: Icon, text: &str, active: bool) -> Response {
-    let label = ui
-        .painter()
-        .layout_no_wrap(text.into(), FontId::proportional(15.), INK);
+    let label =
+        ui.painter()
+            .layout_no_wrap(text.into(), TextStyle::Button.resolve(ui.style()), INK);
     let width = if text.is_empty() {
-        38.
+        BUTTON_HEIGHT
     } else {
-        52. + label.size().x
+        44. + label.size().x
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 38.), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, BUTTON_HEIGHT), Sense::click());
     let name = match icon {
         Icon::Tray => "В трей",
         Icon::Send => "Отправить",
@@ -253,36 +254,50 @@ pub(super) fn pill(ui: &mut Ui, icon: Icon, text: &str, active: bool) -> Respons
     };
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
     let hot = response.hovered() || response.has_focus();
+    let toolbar = matches!(
+        icon,
+        Icon::Screen | Icon::Commands | Icon::Settings | Icon::Tray
+    );
     let bg = match (active, hot) {
-        (true, true) => Color32::from_rgb(42, 64, 161),
-        (true, false) => ACCENT,
-        (false, true) => Color32::WHITE,
-        (false, false) => frost(148),
+        (true, true) => Color32::from_rgb(61, 80, 108),
+        (true, false) => PRIMARY,
+        (false, true) => frost(225),
+        (false, false) if toolbar => frost(82),
+        (false, false) => frost(138),
     };
-    let fg = if active { Color32::WHITE } else { INK };
-    let border = if hot || active {
-        ACCENT
-    } else if text.is_empty() {
+    let fg = if active {
         Color32::WHITE
     } else {
-        EDGE
+        Color32::from_rgb(53, 68, 89)
+    };
+    let border = if response.has_focus() {
+        PRIMARY
+    } else if active || (toolbar && !hot) {
+        Color32::TRANSPARENT
+    } else {
+        Color32::from_black_alpha(if hot { 32 } else { 18 })
     };
     let p = ui.painter();
+    let radius = if text.is_empty() { 17. } else { 11. };
     p.rect(
         rect,
-        19.,
+        radius,
         bg,
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
     icon.paint(
         p,
-        rect.left_center() + vec2(if text.is_empty() { 19. } else { 22. }, 0.),
+        if text.is_empty() {
+            rect.center()
+        } else {
+            rect.left_center() + vec2(18., 0.)
+        },
         fg,
     );
     if !text.is_empty() {
         p.galley_with_override_text_color(
-            rect.left_center() + vec2(38., -label.size().y / 2.),
+            rect.left_center() + vec2(33., -label.size().y / 2.),
             label,
             fg,
         );

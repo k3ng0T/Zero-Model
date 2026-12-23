@@ -9,7 +9,7 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 let label = if self.board.open { "Скрыть задачи" } else { "Задачи и заметки" };
-                if ui.add(Button::new(label).selected(self.board.open).corner_radius(16)).clicked() {
+                if ui.add(Button::new(label).selected(self.board.open).corner_radius(10)).clicked() {
                     self.board.open = !self.board.open;
                 }
                 let name = &self.board.active().name;

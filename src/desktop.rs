@@ -1,4 +1,4 @@
-use crate::intent::{Action, Media};
+use crate::intent::{Action, Browser, Folder, Media};
 use anyhow::{bail, ensure, Context, Result};
 use std::{path::PathBuf, ptr::null, thread, time::Duration};
 use windows::{
@@ -28,7 +28,7 @@ fn modifiers() -> bool {
         .into_iter()
         .any(down)
 }
-fn executable(hwnd: isize) -> Result<String> {
+pub(super) fn executable(hwnd: isize) -> Result<String> {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
@@ -50,7 +50,7 @@ fn executable(hwnd: isize) -> Result<String> {
             .to_lowercase())
     }
 }
-fn event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+pub(super) fn event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -63,7 +63,7 @@ fn event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         },
     }
 }
-fn send(events: &[INPUT]) -> Result<()> {
+pub(super) fn send(events: &[INPUT]) -> Result<()> {
     let accepted = unsafe { SendInput(events, size_of::<INPUT>() as i32) } as usize;
     if accepted != events.len() {
         for e in events[..accepted]
@@ -96,6 +96,10 @@ fn shortcut(keys: &[VIRTUAL_KEY]) -> Result<()> {
 }
 pub struct Com;
 impl Com {
+    pub fn shell() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+        Ok(Self)
+    }
     pub fn init() -> Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         Ok(Self)
@@ -194,16 +198,17 @@ impl Target {
     }
     pub fn insert(&self, text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
         let text = text.replace("\r\n", "\n");
-        let multiline = text.contains('\n');
-        ensure!(safe_text(&text, self.exe=="notepad.exe"), "Не удалось безопасно вставить текст. Абзацы поддерживает только Блокнот. Полный текст в черновике.");
+        let method = insertion_method(&self.exe, &text)?;
         for _ in 0..50 {
             if !modifiers() || cancelled() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        if multiline {
-            return self.notepad_paragraphs(&text, cancelled);
+        if method == Insertion::Notepad {
+            // A successful SendInput count did not mean Notepad inserted the
+            // right characters. Never retry with keys after a native edit.
+            return self.insert_notepad(&text, cancelled);
         }
         let mut chars = text.chars().peekable();
         let mut inputs = Vec::with_capacity(64);
@@ -232,7 +237,7 @@ impl Target {
         }
         Ok(())
     }
-    fn notepad_paragraphs(&self, text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
+    fn insert_notepad(&self, text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
         self.check()?;
         unsafe {
             let edit = self.element.CurrentNativeWindowHandle()?;
@@ -242,15 +247,20 @@ impl Target {
             let mut pid = 0;
             GetWindowThreadProcessId(edit, Some(&mut pid));
             ensure!(
+                !edit.0.is_null() && (class == "edit" || class.starts_with("richedit")),
+                "Не удалось подтвердить редактор Блокнота. Текст в черновике."
+            );
+            ensure!(
                 self.exe == "notepad.exe"
-                    && !edit.0.is_null()
-                    && (class == "edit" || class.starts_with("richedit"))
                     && IsChild(HWND(self.hwnd as _), edit).as_bool()
                     && pid != 0
                     && pid == self.element.CurrentProcessId()? as u32
-                    && executable(edit.0 as isize)? == "notepad.exe"
-                    && GetWindowLongW(edit, GWL_STYLE) & (ES_MULTILINE | ES_READONLY)
-                        == ES_MULTILINE,
+                    && executable(edit.0 as isize)? == "notepad.exe",
+                "Поле не принадлежит выбранному Блокноту. Текст в черновике."
+            );
+            ensure!(
+                GetWindowLongW(edit, GWL_STYLE) & (ES_MULTILINE | ES_READONLY | ES_PASSWORD)
+                    == ES_MULTILINE,
                 "Нужно доступное многострочное поле Блокнота. Текст в черновике."
             );
             self.check()?;
@@ -262,10 +272,28 @@ impl Target {
                 "Цель изменилась"
             );
             replace_selection(edit, text, || {
-                !cancelled() && !modifiers() && foreground() == self.hwnd && self.check().is_ok()
+                self.check().is_ok()
+                    && self.element.CurrentNativeWindowHandle().ok() == Some(edit)
+                    && !cancelled()
+                    && !modifiers()
+                    && foreground() == self.hwnd
             })
         }
     }
+}
+#[derive(Debug, PartialEq)]
+enum Insertion {
+    Notepad,
+    UnicodeKeys,
+}
+fn insertion_method(exe: &str, text: &str) -> Result<Insertion> {
+    let notepad = exe == "notepad.exe";
+    ensure!(safe_text(text, notepad), "Не удалось безопасно вставить текст. Абзацы поддерживает только Блокнот. Полный текст в черновике.");
+    Ok(if notepad {
+        Insertion::Notepad
+    } else {
+        Insertion::UnicodeKeys
+    })
 }
 fn replace_selection(edit: HWND, text: &str, active: impl Fn() -> bool) -> Result<()> {
     // A system edit message carries the UTF-16 text without keyboard input or the clipboard.
@@ -337,7 +365,7 @@ fn safe_text(text: &str, allow_lines: bool) -> bool {
             (c.is_control() && !(allow_lines && c == '\n')) || matches!(c, '\u{2028}' | '\u{2029}')
         })
 }
-fn launch(target: &str) -> Result<()> {
+pub(crate) fn launch(target: &str) -> Result<()> {
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -354,48 +382,127 @@ fn launch(target: &str) -> Result<()> {
     );
     Ok(())
 }
-fn link(name: &str) -> Result<String> {
-    let mut dir =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Недоступна папка LocalAppData")?)
-            .join("ZeroModel/apps");
-    std::fs::create_dir_all(&dir)?;
-    ensure!(
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || " -_".contains(c)),
-        "Недопустимое имя программы"
-    );
-    dir.push(format!("{name}.lnk"));
-    ensure!(
-        dir.is_file(),
-        "Добавьте ярлык {name}.lnk в %LOCALAPPDATA%\\ZeroModel\\apps"
-    );
-    Ok(dir.to_string_lossy().into_owned())
+#[derive(Clone, Copy)]
+pub struct CommandTarget {
+    hwnd: isize,
+    owner: (u32, u64),
 }
-pub fn execute(action: &Action, hwnd: isize) -> Result<String> {
+impl CommandTarget {
+    pub fn snapshot(hwnd: isize) -> Option<Self> {
+        if hwnd == 0 || foreground() != hwnd {
+            return None;
+        }
+        let owner = crate::capture::identity(HWND(hwnd as _)).ok()?;
+        Some(Self { hwnd, owner })
+    }
+    fn check(self) -> Result<isize> {
+        ensure!(
+            foreground() == self.hwnd
+                && crate::capture::identity(HWND(self.hwnd as _))? == self.owner,
+            "Исходное окно или его владелец изменились. Повторите команду."
+        );
+        Ok(self.hwnd)
+    }
+}
+
+fn browser_keys(browser: Browser) -> &'static [VIRTUAL_KEY] {
+    match browser {
+        Browser::Next => &[VK_CONTROL, VK_TAB],
+        Browser::Previous => &[VK_CONTROL, VK_SHIFT, VK_TAB],
+        Browser::New => &[VK_CONTROL, VK_T],
+        Browser::First => &[VK_CONTROL, VK_1],
+        Browser::Last => &[VK_CONTROL, VK_9],
+        Browser::Address => &[VK_CONTROL, VK_L],
+        Browser::Find => &[VK_CONTROL, VK_F],
+        Browser::ZoomIn => &[VK_CONTROL, VK_ADD],
+        Browser::ZoomOut => &[VK_CONTROL, VK_SUBTRACT],
+        Browser::ResetZoom => &[VK_CONTROL, VK_0],
+    }
+}
+
+fn known_folder(folder: Folder) -> Result<String> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures,
+        SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    let id = match folder {
+        Folder::Downloads => FOLDERID_Downloads,
+        Folder::Documents => FOLDERID_Documents,
+        Folder::Pictures => FOLDERID_Pictures,
+        Folder::Desktop => FOLDERID_Desktop,
+    };
+    unsafe {
+        let raw = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None)?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        let path = path?;
+        ensure!(std::path::Path::new(&path).is_dir(), "Папка недоступна");
+        Ok(path)
+    }
+}
+fn adjust_level(current: u8, delta: i8) -> u8 {
+    current.saturating_add_signed(delta).min(100)
+}
+fn volume_endpoint() -> Result<IAudioEndpointVolume> {
+    unsafe {
+        let dev: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
+        Ok(dev
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)?
+            .Activate(CLSCTX_ALL, None)?)
+    }
+}
+fn read_level(volume: &IAudioEndpointVolume) -> Result<u8> {
+    Ok((unsafe { volume.GetMasterVolumeLevelScalar()? } * 100.).round() as u8)
+}
+pub fn current_volume() -> Result<u8> {
+    read_level(&volume_endpoint()?)
+}
+
+// Resolve a single increase before the normal approval check. Chains already
+// require approval and each step must use the result of the previous step.
+pub fn resolve_increase(actions: &mut [Action], read: impl FnOnce() -> Result<u8>) -> Result<()> {
+    if let [Action::Adjust(delta @ 1..)] = actions {
+        actions[0] = Action::Volume(adjust_level(read()?, *delta));
+    }
+    Ok(())
+}
+pub fn launch_builtin(name: &str, cancelled: &impl Fn() -> bool) -> Result<crate::launch::Receipt> {
+    let root = PathBuf::from(std::env::var_os("SystemRoot").context("Нет SystemRoot")?);
+    let path = match name {
+        "Notepad" => root.join("System32/notepad.exe"),
+        "Calculator" => root.join("System32/calc.exe"),
+        "Paint" => root.join("System32/mspaint.exe"),
+        "Explorer" => root.join("explorer.exe"),
+        _ => bail!("Приложение должно пройти проверку каталога Windows"),
+    };
+    crate::launch::open(name, &path.to_string_lossy(), cancelled)
+}
+
+pub fn execute(
+    action: &Action,
+    target: Option<CommandTarget>,
+    cancelled: impl Fn() -> bool,
+) -> Result<String> {
+    let original = || {
+        target
+            .context("Нужен голосовой вызов из исходного окна")?
+            .check()
+    };
     match action {
-        Action::App(name) => match name.as_str() {
-            "Notepad" | "Calculator" => {
-                let exe = if name == "Notepad" {
-                    "notepad.exe"
-                } else {
-                    "calc.exe"
-                };
-                let path = PathBuf::from(std::env::var_os("SystemRoot").context("Нет SystemRoot")?)
-                    .join("System32")
-                    .join(exe);
-                launch(&path.to_string_lossy())?
-            }
-            _ => launch(&link(name)?)?,
-        },
+        Action::App(name) => return Ok(launch_builtin(name, &cancelled)?.status),
+        Action::FindApp(_) => bail!("Приложение не выбрано"),
+        Action::Settings(page) => launch(&format!("ms-settings:{page}"))?,
+        Action::Folder(folder) => launch(&known_folder(*folder)?)?,
         Action::Site(url) => launch(url)?,
         Action::Media(key) => shortcut(&[match key {
             Media::Next => VK_MEDIA_NEXT_TRACK,
             Media::Previous => VK_MEDIA_PREV_TRACK,
             Media::Toggle => VK_MEDIA_PLAY_PAUSE,
+            Media::Stop => VK_MEDIA_STOP,
         }])?,
-        Action::Tab(next) => {
+        Action::Browser(command) => {
+            let hwnd = original()?;
             ensure!(
                 hwnd != 0
                     && matches!(
@@ -405,13 +512,11 @@ pub fn execute(action: &Action, hwnd: isize) -> Result<String> {
                     && foreground() == hwnd,
                 "Нужен исходный браузер"
             );
-            if *next {
-                shortcut(&[VK_CONTROL, VK_TAB])?
-            } else {
-                shortcut(&[VK_CONTROL, VK_SHIFT, VK_TAB])?
-            }
+            original()?;
+            shortcut(browser_keys(*command))?
         }
         Action::Scroll(delta) => unsafe {
+            let hwnd = original()?;
             let mut pt = POINT::default();
             GetCursorPos(&mut pt)?;
             ensure!(
@@ -432,29 +537,38 @@ pub fn execute(action: &Action, hwnd: isize) -> Result<String> {
                 },
             }])?
         },
-        Action::Volume(_) | Action::Mute(_) => unsafe {
-            let dev: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-            let volume: IAudioEndpointVolume = dev
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)?
-                .Activate(CLSCTX_ALL, None)?;
-            if let Action::Volume(v) = action {
-                ensure!(*v <= 100, "Укажите громкость 0–100");
-                volume.SetMasterVolumeLevelScalar(*v as f32 / 100., null())?;
-                return Ok(format!(
-                    "Громкость {:.0}%",
-                    volume.GetMasterVolumeLevelScalar()? * 100.
-                ));
-            }
-            if let Action::Mute(mute) = action {
+        Action::Volume(_) | Action::Adjust(_) | Action::ReadVolume | Action::Mute(_) => unsafe {
+            let volume = volume_endpoint()?;
+            let goal = match action {
+                Action::Volume(v) => Some(*v),
+                Action::Adjust(delta) => Some(adjust_level(read_level(&volume)?, *delta)),
+                _ => None,
+            };
+            ensure!(!cancelled(), "Отменено");
+            if let Some(v) = goal {
+                ensure!(v <= 100, "Укажите громкость 0–100");
+                volume.SetMasterVolumeLevelScalar(v as f32 / 100., null())?;
+            } else if let Action::Mute(mute) = action {
                 volume.SetMute(*mute, null())?;
-                return Ok(if volume.GetMute()?.as_bool() {
-                    "Звук выключен"
-                } else {
-                    "Звук включён"
-                }
-                .into());
             }
+            let actual = read_level(&volume)?;
+            let muted = volume.GetMute()?.as_bool();
+            ensure!(
+                goal.is_none_or(|g| g.abs_diff(actual) <= 1),
+                "Windows сообщает другую громкость · {actual}%"
+            );
+            ensure!(
+                !matches!(action,Action::Mute(m) if *m!=muted),
+                "Windows не подтвердила состояние звука"
+            );
+            return Ok(format!(
+                "Громкость {actual}% · {}",
+                if muted {
+                    "звук выключен"
+                } else {
+                    "звук включён"
+                }
+            ));
         },
     }
     Ok(format!("Запрос передан Windows · {}", action.describe()))
@@ -464,6 +578,7 @@ pub fn speak(
     language: &str,
     rate: i32,
     volume: u16,
+    echo: Option<&crate::audio::Echo>,
     cancelled: impl Fn() -> bool,
 ) -> Result<()> {
     let _com = Com::init()?;
@@ -484,6 +599,28 @@ pub fn speak(
         }
         voice.SetRate(rate)?;
         voice.SetVolume(volume)?;
+        // Only render our own voice. Never open the system output as a recording device.
+        let memory = if echo.is_some() {
+            let memory = windows::Win32::UI::Shell::SHCreateMemStream(None)
+                .context("Не удалось создать поток озвучки")?;
+            let stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
+            let wave = WAVEFORMATEX {
+                wFormatTag: 1,
+                nChannels: 1,
+                nSamplesPerSec: crate::audio::RATE as u32,
+                nAvgBytesPerSec: crate::audio::RATE as u32 * 2,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            // SPDFID_WaveFormatEx, Windows SDK sapi.h
+            let format = windows::core::GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+            stream.SetBaseStream(&memory, &format, &wave)?;
+            voice.SetOutput(&stream, false)?;
+            Some(memory)
+        } else {
+            None
+        };
         let flags = (SPF_ASYNC.0 | SPF_IS_NOT_XML.0) as u32;
         if cancelled() {
             return Ok(());
@@ -495,6 +632,22 @@ pub fn speak(
                 50,
             );
             if status == S_OK {
+                if let Some(memory) = &memory {
+                    let mut bytes = 0;
+                    memory.Seek(0, STREAM_SEEK_END, Some(&mut bytes))?;
+                    ensure!(
+                        bytes > 0 && bytes % 2 == 0 && bytes <= 2 * crate::audio::RATE as u64 * 180,
+                        "Длина озвучки вне диапазона"
+                    );
+                    memory.Seek(0, STREAM_SEEK_SET, None)?;
+                    let mut pcm = vec![0i16; (bytes / 2) as usize];
+                    let mut read = 0;
+                    memory
+                        .Read(pcm.as_mut_ptr().cast(), bytes as u32, Some(&mut read))
+                        .ok()?;
+                    ensure!(u64::from(read) == bytes, "Неполный звук от SAPI");
+                    return crate::audio::play_pcm(std::sync::Arc::new(pcm), echo, cancelled);
+                }
                 return Ok(());
             }
             status.ok()?;
@@ -506,6 +659,74 @@ pub fn speak(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn command_shortcuts_and_volume_are_bounded() {
+        assert_eq!(adjust_level(99, 5), 100);
+        assert_eq!(adjust_level(3, -5), 0);
+        assert_eq!(adjust_level(45, 5), 50);
+        for tool in crate::intent::TOOLS {
+            if let Action::Browser(key) = tool.action {
+                let keys = browser_keys(key);
+                assert!(
+                    keys[0] == VK_CONTROL && !keys.contains(&VK_RETURN) && !keys.contains(&VK_W)
+                );
+            }
+            if tool.action.needs_window() {
+                assert!(execute(&tool.action, None, || false).is_err());
+            }
+        }
+    }
+    #[test]
+    fn notepad_uses_native_edit_for_single_and_multiple_lines() {
+        for text in [
+            "Блокнот и напиши 42.",
+            "Тест 4444 ... 🐱",
+            "Открой калькулятор\nВторая строка",
+        ] {
+            assert_eq!(
+                insertion_method("notepad.exe", text).unwrap(),
+                Insertion::Notepad
+            );
+        }
+        assert_eq!(
+            insertion_method("code.exe", "42").unwrap(),
+            Insertion::UnicodeKeys
+        );
+        assert!(insertion_method("code.exe", "a\nb").is_err());
+        assert!(insertion_method("notepad.exe", "a\tb").is_err());
+    }
+    #[test]
+    fn native_edit_preserves_selection_boundaries_and_exact_digits() {
+        const EM_SETSEL: u32 = 0xb1;
+        unsafe {
+            let edit = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                w!("До --- после"),
+                WS_POPUP | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32),
+                0,
+                0,
+                650,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SendMessageW(edit, EM_SETSEL, WPARAM(3), LPARAM(6));
+            let text = "Пиши 42. Длинная строка 144, 4444 и 17. 🐱";
+            let sent = replace_selection(edit, text, || true);
+            let mut buf = [0u16; 160];
+            let n = GetWindowTextW(edit, &mut buf);
+            DestroyWindow(edit).unwrap();
+            sent.unwrap();
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..n as usize]),
+                format!("До {text} после")
+            );
+        }
+    }
     #[test]
     fn native_edit_keeps_long_unicode_paragraphs() {
         // Hidden test-owned EDIT, never focus a user's window or emit real keyboard events.

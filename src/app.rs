@@ -1,7 +1,7 @@
 use crate::{
     api::Api,
     audio, capture,
-    config::{Chat, Settings},
+    config::{Chat, Service, Settings},
     desktop, intent, vision, voice, Bus, Event, Hotkeys, Mode,
 };
 use eframe::egui;
@@ -25,12 +25,29 @@ enum OperationTime {
 }
 
 pub struct App {
+    pub metrics: crate::diagnostics::Metrics,
+    pub client: Option<crate::bridge::Link>,
+    pub keyphrase: Option<(String, audio::Keyphrase)>,
+    pub filter_voice: bool,
+    live_budget: voice::LiveBudget,
     pub voice: voice::Voice,
     pub screen: vision::Screen,
     pub cfg: Settings,
     pub draft: Settings,
     pub config_open: bool,
-    pub services: [String; 2],
+    pub settings_tab: crate::ui::SettingsTab,
+    pub services: [String; 8],
+    pub board: crate::session::Board,
+    pub live: crate::session::Live,
+    pub guide_request: Option<String>,
+    pub offered: Option<(capture::Source, Instant)>,
+    pub live_preview: Option<(Vec<intent::Action>, Instant)>,
+    pub direct_frame: bool,
+    pub direct_audio: bool,
+    pub last_direct: bool,
+    pub last_standby: bool,
+    pub dnd: bool,
+    pub groq_missing: bool,
     pub devices: Vec<String>,
     pub models: Vec<String>,
     pub listing_vision: bool,
@@ -50,6 +67,9 @@ pub struct App {
     pub overlay: bool,
     pub hide_at: Option<Instant>,
     pub commands: bool,
+    pub command_filter: String,
+    pub pending_commands: Option<PendingCommands>,
+    pub speech_stop: Option<Arc<AtomicBool>>,
     pub warning: String,
     pub message: String,
     bus: Bus,
@@ -62,9 +82,27 @@ pub struct App {
     capture_id: u64,
     stop: Arc<AtomicBool>,
     target: Option<Sender<String>>,
-    window: isize,
+    command_target: Option<desktop::CommandTarget>,
     timer: OperationTime,
     watching: bool,
+}
+pub struct PendingCommands {
+    actions: Vec<intent::Action>,
+    pub applications: Vec<crate::programs::Choice>,
+    id: u64,
+    expires: Instant,
+}
+enum CommandSource {
+    Local,
+    Model,
+    Approved(Vec<crate::programs::Choice>),
+}
+impl CommandSource {
+    fn needs_review(&self, actions: &[intent::Action]) -> bool {
+        matches!(self, Self::Model)
+            || actions.len() > 1
+            || actions.iter().any(intent::Action::confirmation)
+    }
 }
 impl App {
     pub fn new(ctx: egui::Context, api: Api, runtime: Handle) -> Self {
@@ -90,12 +128,37 @@ impl App {
         });
         crate::ui::style(&ctx);
         Self {
+            metrics: Default::default(),
+            client: None,
+            keyphrase: None,
+            filter_voice: false,
+            live_budget: Default::default(),
             voice: Default::default(),
             screen: Default::default(),
+            groq_missing: !cfg!(test) && cfg.uses_groq() && Service::Groq.read().is_err(),
             draft: cfg.clone(),
             cfg,
             config_open: false,
+            settings_tab: Default::default(),
             services: Default::default(),
+            board: if cfg!(test) {
+                Default::default()
+            } else {
+                crate::session::Board::load().unwrap_or_else(|e| crate::session::Board {
+                    message: format!("Не удалось прочитать задачи. {e}"),
+                    open: true,
+                    ..Default::default()
+                })
+            },
+            live: Default::default(),
+            guide_request: None,
+            offered: None,
+            live_preview: None,
+            direct_frame: false,
+            direct_audio: false,
+            last_direct: false,
+            last_standby: false,
+            dnd: false,
             devices: vec![],
             models: vec![],
             listing_vision: false,
@@ -115,6 +178,9 @@ impl App {
             overlay: false,
             hide_at: None,
             commands: false,
+            command_filter: String::new(),
+            pending_commands: None,
+            speech_stop: None,
             warning,
             message: String::new(),
             bus,
@@ -127,7 +193,7 @@ impl App {
             capture_id: 0,
             stop: Default::default(),
             target: None,
-            window: 0,
+            command_target: None,
             timer: OperationTime::Idle,
             watching: false,
         }
@@ -136,7 +202,21 @@ impl App {
         self.gen.load(Ordering::Acquire)
     }
     fn invalidate(&mut self) {
+        self.client_end("cancelled");
+        if let Some(stop) = self.speech_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        self.pending_commands = None;
+        self.guide_request = None;
+        self.offered = None;
+        self.live_preview = None;
+        self.live.action_ready = false;
+        self.live.awaiting_audio = false;
+        self.command_target = None;
         self.voice.stop_partial();
+        if matches!(self.timer, OperationTime::Running(_)) {
+            self.metrics.cancelled += 1;
+        }
         self.timer = OperationTime::Idle;
         self.screen.reset_turn();
         self.gen.fetch_add(1, Ordering::AcqRel);
@@ -147,11 +227,16 @@ impl App {
         self.hide_at = None;
     }
     pub fn cancel(&mut self) {
+        if let Some(link) = &self.client {
+            link.revoke();
+        }
+        self.direct_frame = false;
         self.screen.disconnect();
         self.reset_input();
     }
     fn reset_input(&mut self) {
         self.invalidate();
+        self.live = Default::default();
         self.voice = Default::default();
         self.capture_id += 1;
         self.stop.store(true, Ordering::Release);
@@ -163,6 +248,7 @@ impl App {
         self.status = "Остановлено".into();
     }
     fn begin_timing(&mut self) {
+        self.metrics.first_seen = false;
         self.timer = OperationTime::Running(Instant::now());
     }
     pub fn elapsed(&self) -> Option<Duration> {
@@ -177,9 +263,16 @@ impl App {
         self.status = status.into();
         // A later TTS completion must not change the time to the answer.
         if let OperationTime::Running(started) = self.timer {
-            self.timer = OperationTime::Finished(started.elapsed());
+            let elapsed = started.elapsed();
+            self.metrics.total.add(elapsed);
+            self.timer = OperationTime::Finished(elapsed);
         }
         if self.overlay && !self.recording {
+            // The detached voice viewport can otherwise keep the last
+            // recording status even after the main window has finished.
+            self.bus
+                .ctx
+                .request_repaint_of(crate::ui::voice_overlay_id());
             self.hide_at = Some(Instant::now() + Duration::from_secs(6))
         }
     }
@@ -190,25 +283,61 @@ impl App {
         });
     }
     pub fn save(&mut self) {
+        if self.services.iter().any(|key| !key.trim().is_empty()) {
+            self.message = "У ключа API нажмите «Записать» или очистите поле нового ключа.".into();
+            return;
+        }
         if let Err(e) = self.draft.save() {
             self.message = e.to_string();
             return;
         }
         self.cancel();
         self.history.clear();
+        self.board.clear_memory();
+        self.last_direct = false;
+        self.direct_audio = false;
         if self.draft.speech != crate::config::Speech::Whisper
             || !self.draft.whisper_managed
             || self.draft.whisper_cpu != self.cfg.whisper_cpu
+            || self.draft.power() != self.cfg.power()
         {
             self.api.reset_whisper();
         }
+        self.metrics = Default::default();
         self.cfg = self.draft.clone();
+        if self
+            .keyphrase
+            .as_ref()
+            .is_some_and(|(mic, _)| *mic != self.cfg.microphone)
+        {
+            self.keyphrase = None;
+            self.filter_voice = false;
+        }
+        self.groq_missing = self.cfg.uses_groq() && Service::Groq.read().is_err();
         if let Some(h) = &self.hotkeys {
             h.update(self.cfg.dictate_key, self.cfg.assistant_key);
         }
         self.config_open = false;
         self.services = Default::default();
         self.status = "Настройки сохранены".into();
+    }
+    pub fn release_ollama(&mut self, model: String) {
+        if self.busy || self.recording || !self.config_open {
+            return;
+        }
+        self.cancel();
+        let api = self.api.clone();
+        let bus = self.bus.clone();
+        let id = self.id();
+        let port = self.cfg.ollama_port;
+        self.busy = true;
+        self.message = "Проверяю загруженные модели Ollama…".into();
+        self.handle = Some(self.runtime.spawn(async move {
+            bus.send(match api.release_model(port, model.trim()).await {
+                Ok(t) => Event::Result(id, t),
+                Err(e) => Event::Error(id, e.to_string()),
+            });
+        }));
     }
     pub fn fetch_models(&mut self, vision: bool) {
         self.cancel();
@@ -233,8 +362,39 @@ impl App {
             });
         }));
     }
-    pub fn start(&mut self, mode: Mode, window: isize) {
-        if mode == Mode::Dictate {
+    pub fn start(&mut self, mode: Mode, hotkey_window: Option<isize>) {
+        self.begin_capture(mode, hotkey_window, false, false);
+    }
+    pub fn start_standby(&mut self) {
+        if !self
+            .keyphrase
+            .as_ref()
+            .is_some_and(|(mic, _)| *mic == self.cfg.microphone)
+        {
+            self.status = "Сначала запишите два образца обращения в настройках микрофона".into();
+            return;
+        }
+        self.begin_capture(Mode::Live, None, true, false);
+    }
+    fn begin_capture(
+        &mut self,
+        mode: Mode,
+        hotkey_window: Option<isize>,
+        standby: bool,
+        direct: bool,
+    ) {
+        if mode == Mode::Live && self.dnd {
+            self.status = "Выключите «Не беспокоить», чтобы запустить Live".into();
+            return;
+        }
+        let share = direct && self.direct_frame && self.screen.connected;
+        if direct {
+            if let Err(e) = self.check_direct(share) {
+                self.status = e.to_string();
+                return;
+            }
+        }
+        if mode == Mode::Dictate || standby {
             self.cancel();
         } else {
             self.reset_input();
@@ -242,14 +402,32 @@ impl App {
         self.transcript.clear();
         self.output.clear();
         self.warning.clear();
-        self.overlay = window != 0;
+        // A hotkey can arrive during a focus switch with no foreground HWND.
+        // Still track its release, but never insert into a replacement window.
+        self.overlay = hotkey_window.is_some();
+        let window = hotkey_window.unwrap_or_default();
         self.mode = Some(mode);
-        self.window = window;
-        if let Err(e) = self.cfg.check_speech() {
+        if mode == Mode::Assistant && self.allow {
+            self.command_target = desktop::CommandTarget::snapshot(window);
+        }
+        if let Err(e) = if direct {
+            Ok(())
+        } else {
+            self.cfg.check_speech()
+        } {
             self.finish(&e.to_string());
             return;
         }
-        self.status = if mode == Mode::Live && self.cfg.wake {
+        if mode == Mode::Live {
+            self.live.start(direct, share);
+            self.last_direct = direct;
+        }
+        self.voice.standby = standby;
+        self.status = if direct {
+            "Прямой Live · жду речь"
+        } else if standby {
+            "Жду обращение · локально"
+        } else if mode == Mode::Live && self.cfg.wake {
             "Жду «Окей, Кинни»"
         } else if mode == Mode::Live {
             "Слушаю до паузы"
@@ -266,15 +444,25 @@ impl App {
         let cid = self.capture_id;
         let live = mode == Mode::Live;
         let opts = audio::Recording {
+            direct: direct.then(|| crate::realtime::Mic::new(bus.clone(), cid)),
+            game: self.cfg.game_audio,
+            pause_ms: self.cfg.pause_ms,
+            echo: self.duplex_enabled().then(|| self.voice.echo.clone()),
             diagnostic: false,
             live,
             dictate: mode == Mode::Dictate,
             noisy: self.cfg.noisy_room,
-            partials: self.cfg.speech.local() && self.cfg.partials && !(live && self.cfg.wake),
+            partials: !self.cfg.economy
+                && !direct
+                && self.cfg.speech.local()
+                && self.cfg.partials
+                && !(live && self.filter_voice)
+                && !standby
+                && !(live && self.cfg.wake),
             mute_input: self.voice.mute_input.clone(),
         };
         thread::spawn(move || {
-            if let Err(e) = speech.check_key() {
+            if let Err(e) = if direct { Ok(()) } else { speech.check_key() } {
                 bus.send(Event::AudioError(cid, e.to_string()));
                 return;
             }
@@ -327,6 +515,15 @@ impl App {
         }
     }
     fn audio(&mut self, samples: Vec<i16>) {
+        if self.live.direct || self.live.ignore_utterance {
+            return;
+        }
+        if self.mode == Some(Mode::Live) && !self.accept_audio(&samples) {
+            return;
+        }
+        if self.mode == Some(Mode::Live) && !self.charge_live() {
+            return;
+        }
         if self.mode == Some(Mode::Dictate) && samples.len() == audio::DICTATION_LIMIT {
             self.voice.stop_partial();
             self.target = None;
@@ -346,7 +543,6 @@ impl App {
         if self.mode == Some(Mode::Live) {
             self.invalidate();
             self.begin_timing();
-            self.window = desktop::foreground();
         }
         self.busy = true;
         self.output.clear();
@@ -389,10 +585,23 @@ impl App {
         if self.input.trim().is_empty() {
             return;
         }
-        self.reset_input();
-        self.window = 0;
+        let live = self.mode == Some(Mode::Live) && self.recording;
+        if live && self.live.direct {
+            self.status = "Остановите прямой Live перед текстовым запросом".into();
+            return;
+        }
+        if live {
+            // The typed correction supersedes any speech already in progress.
+            self.live.ignore_utterance = true;
+            self.invalidate();
+            if !self.charge_live() {
+                return;
+            }
+        } else {
+            self.reset_input();
+            self.mode = Some(Mode::Assistant);
+        }
         self.begin_timing();
-        self.mode = Some(Mode::Assistant);
         let q = std::mem::take(&mut self.input);
         self.output.clear();
         self.transcript = q.trim().to_string();
@@ -426,45 +635,30 @@ impl App {
             self.cancel();
             return;
         }
+        if self.local_session_request() {
+            return;
+        }
         if self.screen.connected {
+            self.live.action_ready = self.mode == Some(Mode::Live) && self.screen.mode.acts();
             self.see();
             return;
         }
+        if self.screen.stream.is_some() {
+            self.finish("Включён локальный просмотр. Для вопросов разрешите передачу экрана.");
+            return;
+        }
+        if let Some((launch, question)) = crate::session::launch_guide(&self.transcript) {
+            self.guide_request = Some(question);
+            self.route_commands(vec![launch], CommandSource::Model);
+            return;
+        }
         if let Some(actions) = intent::plan(&self.transcript) {
-            if !self.allow
-                || self.mode == Some(Mode::Live)
-                || (actions.iter().any(intent::Action::needs_window) && self.window == 0)
-            {
-                bus.send(Event::Preview(id, actions));
-                return;
-            }
-            self.status = "Выполняю команду".into();
-            self.busy = true;
-            let window = self.window;
-            let gen = self.gen.clone();
-            thread::spawn(move || {
-                let result = desktop::Com::init().and_then(|_com| {
-                    let mut reports = vec![];
-                    for action in actions {
-                        anyhow::ensure!(gen.load(Ordering::Acquire) == id, "Отменено");
-                        match desktop::execute(&action, window) {
-                            Ok(result) => reports.push(result),
-                            Err(error) => {
-                                reports.push(format!(
-                                    "Шаг «{}» остановлен. {error}",
-                                    action.describe()
-                                ));
-                                anyhow::bail!("{}", reports.join(" · "));
-                            }
-                        }
-                    }
-                    Ok(reports.join(" · "))
-                });
-                bus.send(match result {
-                    Ok(msg) => Event::Result(id, msg),
-                    Err(e) => Event::Error(id, e.to_string()),
-                })
-            });
+            let source = if self.cfg.speech == crate::config::Speech::Gemini {
+                CommandSource::Model
+            } else {
+                CommandSource::Local
+            };
+            self.route_commands(actions, source);
             return;
         }
         if self.cfg.chat == Chat::Off {
@@ -473,7 +667,7 @@ impl App {
             );
             return;
         }
-        let history = self.history.clone();
+        let history = self.board.with_context(&self.history);
         let text = self.transcript.clone();
         let api = self.api.clone();
         let cfg = self.cfg.clone();
@@ -486,34 +680,173 @@ impl App {
                 })
                 .await;
             bus.send(match r {
-                Ok(text) => Event::Answer(id, text),
+                Ok(crate::api::Reply::Text(text)) => Event::Answer(id, text),
+                Ok(crate::api::Reply::Proposal(actions)) => Event::Proposal(id, actions),
                 Err(e) => Event::Error(id, e.to_string()),
             })
         }));
     }
+    fn route_commands(&mut self, actions: Vec<intent::Action>, source: CommandSource) {
+        if self.screen.connected || self.screen.stream.is_some() {
+            self.finish("Во время просмотра команды Windows отключены");
+            return;
+        }
+        let window_action = actions.iter().any(intent::Action::needs_window);
+        let preview = if self.mode != Some(Mode::Assistant) {
+            Some("Предпросмотр · в Live команды не выполняются. Используйте «Спросить».".into())
+        } else if window_action
+            && (self.command_target.is_none() || matches!(source, CommandSource::Model))
+        {
+            // Bringing the approval window to the foreground would invalidate this target.
+            Some(format!("Предпросмотр · произнесите точную команду из каталога через Ctrl + Shift + {} в исходном окне с разрешёнными командами.", self.cfg.assistant_key))
+        } else if !self.command_permission() {
+            Some("Предпросмотр · включите «Разрешить команды Windows на этот сеанс» и повторите запрос.".into())
+        } else {
+            None
+        };
+        if let Some(reason) = preview {
+            self.bus.send(Event::Preview(self.id(), actions, reason));
+            return;
+        }
+        // The worker must resolve app identities and the exact new volume
+        // before review. It enforces the same model approval rule.
+        let needs_lookup = actions.iter().any(|a| a.app_query().is_some())
+            || matches!(actions.as_slice(), [intent::Action::Adjust(1..)]);
+        if !needs_lookup && source.needs_review(&actions) {
+            self.review_commands(actions, Vec::new());
+        } else {
+            self.run_commands(actions, source);
+        }
+    }
+    fn review_commands(
+        &mut self,
+        actions: Vec<intent::Action>,
+        applications: Vec<crate::programs::Choice>,
+    ) {
+        self.output = actions
+            .iter()
+            .map(intent::Action::describe)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.finish("Проверьте действия · подтверждение доступно 30 секунд");
+        self.overlay = false;
+        self.pending_commands = Some(PendingCommands {
+            actions,
+            applications,
+            id: self.id(),
+            expires: Instant::now() + Duration::from_secs(30),
+        });
+        self.bus.send(Event::Show);
+    }
+    pub fn confirm_commands(&mut self) {
+        let Some(pending) = self.pending_commands.take() else {
+            return;
+        };
+        if self.id() != pending.id
+            || !self.command_permission()
+            || self.mode != Some(Mode::Assistant)
+            || self.screen.connected
+            || self.busy
+            || self.recording
+            || pending.applications.iter().any(|a| !a.ready())
+            || Instant::now() >= pending.expires
+        {
+            self.finish("Подтверждение недействительно · повторите запрос");
+            return;
+        }
+        self.begin_timing();
+        self.run_commands(
+            pending.actions,
+            CommandSource::Approved(pending.applications),
+        );
+    }
+    fn run_commands(&mut self, mut actions: Vec<intent::Action>, source: CommandSource) {
+        if self.screen.connected || self.screen.stream.is_some() {
+            self.finish("Во время просмотра команды Windows отключены");
+            return;
+        }
+        let guiding = self.guide_request.is_some() && actions.len() == 1;
+        let has_programs = actions.iter().any(|a| a.app_query().is_some());
+        self.status = if has_programs {
+            "Ищу приложения в Windows"
+        } else {
+            "Выполняю команду"
+        }
+        .into();
+        self.busy = true;
+        let target = self.command_target.take();
+        let gen = self.gen.clone();
+        let bus = self.bus.clone();
+        let id = self.dispatch_id();
+        thread::spawn(move || {
+            let cancelled = || gen.load(Ordering::Acquire) != id;
+            let result = (|| -> anyhow::Result<Event> {
+                let _com = desktop::Com::shell()?;
+                let catalog = if has_programs {
+                    crate::programs::Catalog::read(&cancelled)?
+                } else {
+                    Default::default()
+                };
+                let choices = if let CommandSource::Approved(approved) = source {
+                    approved
+                } else {
+                    desktop::resolve_increase(&mut actions, desktop::current_volume)?;
+                    let choices = catalog.resolve(&actions)?;
+                    if source.needs_review(&actions)
+                        || choices.iter().any(crate::programs::Choice::needs_review)
+                    {
+                        return Ok(Event::ReviewCommands(id, actions, choices));
+                    }
+                    choices
+                };
+                catalog.validate(&actions, &choices)?;
+                if guiding {
+                    let receipt = if let Some(query) = actions[0].app_query() {
+                        catalog.launch(query, &choices, &cancelled)?
+                    } else if let intent::Action::App(name) = &actions[0] {
+                        desktop::launch_builtin(name, &cancelled)?
+                    } else {
+                        anyhow::bail!("Нужна одна программа")
+                    };
+                    return Ok(Event::Guided(id, receipt));
+                }
+                let report = intent::run(&actions, cancelled, |action| {
+                    if let Some(query) = action.app_query() {
+                        Ok(catalog.launch(query, &choices, &cancelled)?.status)
+                    } else {
+                        desktop::execute(action, target, cancelled)
+                    }
+                })?;
+                Ok(Event::Result(id, report))
+            })();
+            if !cancelled() {
+                bus.send(result.unwrap_or_else(|err| Event::Error(id, err.to_string())));
+            }
+        });
+    }
+    pub fn stop_speaking(&mut self) {
+        if let Some(stop) = &self.speech_stop {
+            stop.store(true, Ordering::Release);
+            self.status = "Останавливаю озвучивание".into();
+        }
+    }
     fn answer(&mut self, text: String) {
         self.output = text.clone();
-        if self.screen.connected {
-            self.screen.previous = Some((self.transcript.clone(), text.clone()));
+        let history = if self.screen.connected {
+            self.screen.previous.get_or_insert_with(Vec::new)
         } else {
-            self.history.push((self.transcript.clone(), text.clone()));
-            while self.history.len() > 8
-                || self
-                    .history
-                    .iter()
-                    .map(|(q, a)| q.len() + a.len())
-                    .sum::<usize>()
-                    > 24000
-            {
-                self.history.remove(0);
-            }
-        }
+            &mut self.history
+        };
+        crate::session::remember(history, self.transcript.clone(), text.clone());
         self.finish("Ответ готов");
         if self.cfg.tts
             && (self.mode != Some(Mode::Live) || self.headphones || self.cfg.speaker_mode)
         {
             let mute = self.voice.mute_input.clone();
-            if self.mode == Some(Mode::Live) && !self.headphones {
+            let echo = self.duplex_enabled().then(|| self.voice.echo.clone());
+            if echo.is_some() {
+                self.voice.last_spoken = Some((text.clone(), Instant::now()));
+            } else if self.mode == Some(Mode::Live) && !self.headphones {
                 mute.store(true, Ordering::Release);
                 self.level = 0.;
             }
@@ -522,20 +855,24 @@ impl App {
             let bus = self.bus.clone();
             self.busy = true;
             self.status = "Озвучиваю ответ".into();
+            let stop = Arc::new(AtomicBool::new(false));
+            self.speech_stop = Some(stop.clone());
             let (language, rate, volume) = (
                 self.cfg.tts_language.clone(),
                 self.cfg.tts_rate,
                 self.cfg.tts_volume,
             );
             thread::spawn(move || {
-                let r = desktop::speak(&text, &language, rate, volume, || {
-                    gen.load(Ordering::Acquire) != id
+                let r = desktop::speak(&text, &language, rate, volume, echo.as_ref(), || {
+                    stop.load(Ordering::Acquire) || gen.load(Ordering::Acquire) != id
                 });
                 mute.store(false, Ordering::Release);
-                bus.send(match r {
-                    Ok(()) => Event::Result(id, "Ответ готов".into()),
-                    Err(e) => Event::Result(id, format!("Не удалось озвучить ответ. {e}")),
-                });
+                let msg = match r {
+                    Ok(()) if stop.load(Ordering::Acquire) => "Озвучивание остановлено".into(),
+                    Ok(()) => "Ответ готов".into(),
+                    Err(e) => format!("Не удалось озвучить ответ. {e}"),
+                };
+                bus.send(Event::Spoken(id, msg));
             });
         }
     }
@@ -553,7 +890,7 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Event::Press(mode, w) if !self.config_open => self.start(mode, w),
+                Event::Press(mode, w) if !self.config_open => self.start(mode, Some(w)),
                 Event::Cancel => {
                     if self.config_open && self.busy {
                         self.message = "Проверка подключения отменена".into();
@@ -579,7 +916,9 @@ impl App {
                     self.voice.imported = Some(Arc::new(pcm));
                     self.finish("WAV загружен на этом ПК. Подтвердите распознавание.");
                 }
-                Event::PartialAudio(cid, pcm) if self.capture_id == cid && self.recording => {
+                Event::PartialAudio(cid, pcm)
+                    if self.capture_id == cid && self.recording && !self.live.ignore_utterance =>
+                {
                     self.preview_audio(pcm)
                 }
                 Event::PartialText(id, t) if self.id() == id && self.recording && !self.busy => {
@@ -596,7 +935,27 @@ impl App {
                 Event::SpeechStarted(id)
                     if self.capture_id == id && self.mode == Some(Mode::Live) =>
                 {
+                    self.live.ignore_utterance = false;
+                    // A random sound in standby must not cancel a response, open the
+                    // cloud path, or steal the next user turn.
+                    if self.voice.standby && self.voice.armed_until.is_none() {
+                        continue;
+                    }
+                    if !self.voice.standby && self.filter_voice && self.busy {
+                        // Wait for the voice check before interrupting an active reply.
+                        continue;
+                    }
+                    if let Some((_, at)) = self
+                        .voice
+                        .last_spoken
+                        .as_mut()
+                        .filter(|_| self.speech_stop.is_some())
+                    {
+                        *at = Instant::now();
+                    }
                     self.invalidate();
+                    self.live.awaiting_audio = true;
+                    self.output.clear();
                     self.voice.armed_phrase = self
                         .voice
                         .armed_until
@@ -605,6 +964,10 @@ impl App {
                     self.status = "Слушаю новую фразу".into();
                 }
                 Event::AudioError(id, s) if self.capture_id == id => {
+                    if self.mode == Some(Mode::Live) {
+                        self.pause_live(&s);
+                        continue;
+                    }
                     self.capture_id += 1;
                     self.voice.armed_until = None;
                     self.voice.armed_phrase = false;
@@ -615,34 +978,124 @@ impl App {
                 }
                 Event::Transcript(id, t) if self.id() == id => {
                     if let Some(started) = self.voice.recognition_started.take() {
-                        self.voice.metrics = Some(started.elapsed());
+                        let duration = started.elapsed();
+                        self.metrics.speech.add(duration);
+                        self.voice.metrics = Some(duration);
                     }
                     self.accept_transcript(t);
                 }
                 Event::Quiet(id) if self.id() == id => {
                     self.voice.armed_phrase = false;
+                    self.speech_stop = None;
                     self.finish("Речь не распознана · продолжаю слушать");
                 }
-                Event::Delta(id, t) if self.id() == id => self.output.push_str(&t),
+                Event::Delta(id, t) if self.id() == id => {
+                    if let OperationTime::Running(started) = self.timer {
+                        if !self.metrics.first_seen && !t.is_empty() {
+                            self.metrics.first.add(started.elapsed());
+                            self.metrics.first_seen = true;
+                        }
+                    }
+                    self.output.push_str(&t)
+                }
+                Event::Spoken(id, msg) if self.id() == id && self.speech_stop.is_some() => {
+                    if let Some((_, at)) = self.voice.last_spoken.as_mut() {
+                        *at = Instant::now();
+                    }
+                    self.speech_stop = None;
+                    self.finish(&msg);
+                }
                 Event::Answer(id, t) if self.id() == id => self.answer(t),
-                Event::Preview(id, a) if self.id() == id => {
-                    self.output = a
+                Event::ReviewCommands(id, actions, choices)
+                    if self.id() == id
+                        && self.command_permission()
+                        && self.mode == Some(Mode::Assistant)
+                        && !self.screen.connected =>
+                {
+                    self.review_commands(actions, choices);
+                }
+                Event::Proposal(id, actions)
+                    if self.id() == id
+                        && !self.screen.connected
+                        && !self.live.direct
+                        && matches!(self.mode, Some(Mode::Assistant | Mode::Live)) =>
+                {
+                    self.route_commands(actions, CommandSource::Model);
+                }
+                Event::Guided(id, receipt)
+                    if self.id() == id
+                        && self.guide_request.is_some()
+                        && self.allow
+                        && self.mode == Some(Mode::Assistant)
+                        && !self.screen.connected =>
+                {
+                    self.board.active_mut().last = Some((Instant::now(), receipt.status.clone()));
+                    self.finish(&receipt.status);
+                    self.offered = Some((receipt.source, Instant::now() + Duration::from_secs(30)));
+                    self.overlay = false;
+                }
+                Event::Preview(id, actions, reason) if self.id() == id => {
+                    if self.mode == Some(Mode::Live)
+                        && !self.voice.standby
+                        && !actions.iter().any(intent::Action::needs_window)
+                    {
+                        self.live_preview =
+                            Some((actions.clone(), Instant::now() + Duration::from_secs(30)));
+                    }
+                    self.output = actions
                         .iter()
                         .map(intent::Action::describe)
                         .collect::<Vec<_>>()
                         .join("\n");
-                    self.finish("Предпросмотр · действие не выполнялось");
+                    self.finish(&reason);
                 }
                 Event::Result(id, t) if self.id() == id => {
+                    self.client_end("reported");
                     if self.config_open {
                         self.message = t.clone();
                     }
+                    if !self.config_open && self.mode == Some(Mode::Assistant) {
+                        self.board.active_mut().last = Some((Instant::now(), t.clone()))
+                    }
                     self.finish(&t)
                 }
+                Event::DirectInput(cid, input)
+                    if cid == self.capture_id
+                        && self.live.direct
+                        && self.recording
+                        && self.live.awaiting_audio =>
+                {
+                    self.live.awaiting_audio = false;
+                    self.direct_turn(input);
+                }
+                Event::DirectText(id, text) if id == self.id() && self.live.direct => {
+                    self.transcript = text
+                }
+                Event::DirectDone(id, question, answer) if id == self.id() && self.live.direct => {
+                    self.speech_stop = None;
+                    self.transcript = question;
+                    self.output = answer;
+                    if !self.transcript.is_empty() {
+                        crate::session::remember(
+                            &mut self.live.direct_history,
+                            self.transcript.clone(),
+                            self.output.clone(),
+                        )
+                    }
+                    self.finish("Прямой Live · слушаю");
+                }
                 Event::Error(id, e) if self.id() == id => {
-                    self.screen.pending = None;
-                    self.screen.connected = false;
-                    self.screen.previous = None;
+                    self.metrics.errors += 1;
+                    if let OperationTime::Running(started) = self.timer {
+                        self.timer = OperationTime::Finished(started.elapsed());
+                    }
+                    if self.mode == Some(Mode::Live) && self.recording {
+                        self.pause_live(&e);
+                        continue;
+                    }
+                    let steps = std::mem::take(&mut self.screen.log);
+                    self.screen.disconnect();
+                    self.screen.log = steps;
                     if self.config_open {
                         self.message = e.clone();
                         self.recording = false;
@@ -655,11 +1108,21 @@ impl App {
                         self.capture_id += 1;
                         self.recording = false;
                     }
+                    self.client_end("error");
                     self.finish(&e);
                 }
                 Event::Models(id, models) if self.id() == id => {
                     self.finish("Список моделей загружен");
                     self.message = format!("Доступно моделей: {}", models.len());
+                    if !self.listing_vision && self.draft.chat == Chat::Groq {
+                        let missing = self.draft.missing_groq_models(&models);
+                        self.message = if missing.is_empty() {
+                            "Groq · выбранные модели есть в каталоге. Генерация не проверялась."
+                                .into()
+                        } else {
+                            format!("Groq · в каталоге нет {}", missing.join(", "))
+                        };
+                    }
                     self.models = models;
                 }
                 Event::Devices(Ok(d)) => self.devices = d,
@@ -668,15 +1131,39 @@ impl App {
                 _ => {}
             }
         }
+        self.poll_client(ctx);
+        self.poll_session(ctx);
+        self.poll_screen(ctx);
         if let Some(deadline) = self.voice.armed_until {
             if Instant::now() >= deadline {
                 self.voice.armed_until = None;
-                self.status = "Жду «Окей, Кинни»".into();
+                self.status = if self.voice.standby {
+                    "Жду обращение · локально"
+                } else {
+                    "Жду «Окей, Кинни»"
+                }
+                .into();
             } else {
                 ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
             }
         }
-        let watch = self.recording || self.busy || self.overlay || self.screen.connected;
+        if let Some(p) = &self.pending_commands {
+            if Instant::now() >= p.expires || !self.command_permission() || self.screen.connected {
+                self.pending_commands = None;
+                self.client_end("expired");
+                self.status = "Подтверждение отменено".into();
+            } else {
+                ctx.request_repaint_after(p.expires.saturating_duration_since(Instant::now()));
+            }
+        }
+        let watch = self.recording
+            || self.busy
+            || self.overlay
+            || self.screen.stream.is_some()
+            || self.screen.connected
+            || self.client_pending()
+            || self.offered.is_some()
+            || self.pending_commands.is_some();
         if watch != self.watching {
             if let Some(h) = &self.hotkeys {
                 h.watch(watch);
@@ -693,7 +1180,9 @@ impl App {
         }
     }
 }
+mod client;
 mod screen;
+mod session;
 mod speech;
 impl Drop for App {
     fn drop(&mut self) {
